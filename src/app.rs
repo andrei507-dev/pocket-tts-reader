@@ -46,13 +46,18 @@ pub struct App {
     recorded: Option<PathBuf>,
     done: Option<String>,
     closing: bool,
+    /// Окно уже развёрнуто на весь экран при запуске.
+    maximized: bool,
     /// Идёт подготовка книги.
     job: Option<Job>,
 }
 
 /// Окошко «Записать в MP3».
 struct Ask {
+    /// Вся папка, а не выбранные файлы.
     folder: bool,
+    /// Выбранные файлы; сначала это открытая глава.
+    picked: Vec<PathBuf>,
     chapters: Vec<PathBuf>,
     again: bool,
 }
@@ -150,6 +155,7 @@ impl App {
             recorded: None,
             done: None,
             closing: false,
+            maximized: false,
             job: None,
             settings,
             root,
@@ -225,12 +231,26 @@ impl App {
     }
 
     fn choose_book(&mut self) {
-        let folder = self.book.as_ref().and_then(|b| b.path.parent()).unwrap_or(&self.root);
-        if let Some(path) =
-            rfd::FileDialog::new().set_title("Книга или глава").set_directory(folder).add_filter("Книги", &["txt", "fb2", "zip"]).pick_file()
-        {
-            self.open(&path, false);
+        let dialog = rfd::FileDialog::new().set_title("Книга или глава").set_directory(self.library());
+        if let Some(path) = dialog.add_filter("Книги", &["txt", "fb2", "zip"]).pick_file() {
+            self.take(&path);
         }
+    }
+
+    /// Книгу выбрал человек: следующую он, скорее всего, возьмёт там же.
+    /// Главы, которые программа открывает сама, эту папку не меняют.
+    fn take(&mut self, path: &Path) {
+        if self.open(path, false)
+            && let Some(folder) = self.book.as_ref().and_then(|b| b.path.parent())
+        {
+            self.settings.library = Some(settings::store(&self.root, folder));
+        }
+    }
+
+    /// Откуда выбирать книгу: прежняя папка, а если её нет — рядом с открытой книгой.
+    fn library(&self) -> PathBuf {
+        let known = self.settings.library.as_ref().map(|f| settings::restore(&self.root, f)).filter(|f| f.is_dir());
+        known.or_else(|| Some(self.book.as_ref()?.path.parent()?.into())).unwrap_or_else(|| self.root.clone())
     }
 
     fn prepare(&mut self) {
@@ -373,7 +393,7 @@ impl App {
             self.settings.font = (self.settings.font * zoom).clamp(12.0, 48.0);
         }
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
-            self.open(&path, false);
+            self.take(&path);
         }
     }
 
@@ -446,8 +466,9 @@ impl App {
             }
             let ready = self.book.is_some() && !active;
             if ui.add_enabled(ready, egui::Button::new("Записать в MP3…")).on_disabled_hover_text("Сначала откройте книгу и остановите чтение").clicked() {
-                let chapters = self.book.as_ref().and_then(|b| b.path.parent()).map(record::chapters).unwrap_or_default();
-                self.ask = Some(Ask { folder: false, chapters, again: false });
+                let current = self.book.as_ref().map(|b| b.path.clone());
+                let chapters = current.as_ref().and_then(|p| p.parent()).map(record::chapters).unwrap_or_default();
+                self.ask = Some(Ask { folder: false, picked: current.into_iter().collect(), chapters, again: false });
             }
             ui.checkbox(&mut self.settings.next_file, "Потом следующая глава")
                 .on_hover_text("Дочитав файл, открыть следующий по имени .txt той же папки");
@@ -566,10 +587,16 @@ impl App {
         }
     }
 
-    /// Куда писать: папка записей и в ней папка книги.
+    /// Общая папка записей.
+    fn records(&self) -> PathBuf {
+        self.settings.records.as_ref().map_or(self.root.join("output"), |f| settings::restore(&self.root, f))
+    }
+
+    /// Куда писать: папка записей и в ней папка книги, из которой взяты главы.
     fn record_folder(&self) -> PathBuf {
-        let base = self.settings.records.as_ref().map_or(self.root.join("output"), |f| settings::restore(&self.root, f));
-        let book = self.book.as_ref().and_then(|b| b.path.parent()?.file_name());
+        let base = self.records();
+        let picked = self.ask.as_ref().filter(|a| !a.folder).and_then(|a| a.picked.first());
+        let book = picked.or(self.book.as_ref().map(|b| &b.path)).and_then(|p| p.parent()?.file_name());
         // Книга одним файлом лежит прямо в output версии v.4: своя папка ей не нужна.
         match book {
             Some(name) if name != "output" => base.join(name),
@@ -645,18 +672,30 @@ impl App {
     fn ask_window(&mut self, ctx: &egui::Context) {
         let folder = self.record_folder();
         let (Some(ask), Some(book)) = (&mut self.ask, &self.book) else { return };
-        let (mut start, mut close, mut browse) = (None, false, false);
+        let (mut start, mut close, mut browse, mut pick) = (None, false, false, false);
         let modal = egui::Modal::new("record".into()).show(ctx, |ui| {
             ui.set_width(560.0);
             ui.heading("Записать в MP3");
             ui.add_space(6.0);
-            ui.radio_value(&mut ask.folder, false, format!("Эта глава: {}", stem(&book.path)));
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut ask.folder, false, format!("Выбранные файлы: {}", ask.picked.len()));
+                pick = ui.button("Выбрать файлы…").on_hover_text("Один или несколько: Ctrl — по одному, Shift — подряд").clicked();
+            });
+            if !ask.folder {
+                ui.indent("picked", |ui| {
+                    egui::ScrollArea::vertical().max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
+                        for path in &ask.picked {
+                            ui.add(egui::Label::new(stem(path)).truncate());
+                        }
+                    });
+                });
+            }
             ui.radio_value(&mut ask.folder, true, format!("Все главы папки: {}", ask.chapters.len()));
             ui.add_space(6.0);
             ui.label(format!("Куда: {}", folder.display()));
             browse = ui.button("Другая папка…").clicked();
             ui.add_space(6.0);
-            let mut files = if ask.folder { ask.chapters.clone() } else { vec![book.path.clone()] };
+            let mut files = if ask.folder { ask.chapters.clone() } else { ask.picked.clone() };
             let count = files.len();
             let missing: Vec<PathBuf> = files.iter().filter(|f| !record::target(&folder, f).exists()).cloned().collect();
             if missing.len() < count {
@@ -676,8 +715,15 @@ impl App {
                 close = ui.button("Отмена").clicked();
             });
         });
-        if browse {
-            if let Some(path) = rfd::FileDialog::new().set_title("Папка для записей").pick_folder() {
+        if pick {
+            let near = ask.picked.first().unwrap_or(&book.path).parent().unwrap_or(&self.root);
+            let dialog = rfd::FileDialog::new().set_title("Главы для записи").set_directory(near);
+            if let Some(mut files) = dialog.add_filter("Подготовленный текст", &["txt"]).pick_files() {
+                record::sort(&mut files);
+                (ask.picked, ask.folder) = (files, false);
+            }
+        } else if browse {
+            if let Some(path) = rfd::FileDialog::new().set_title("Папка для записей").set_directory(self.records()).pick_folder() {
                 self.settings.records = Some(settings::store(&self.root, &path));
             }
         } else if let Some(files) = start {
@@ -729,6 +775,11 @@ impl eframe::App for App {
             // Проверка без звука: время идёт, как при настоящем чтении.
             let step = ctx.input(|i| i.unstable_dt).min(1.0);
             self.reader.pull((step * crate::audio::RATE as f32) as usize);
+        }
+        // Не with_maximized: окно создаётся скрытым, и Windows оставляет ему прежний размер.
+        if !self.maximized && ctx.cumulative_pass_nr() > 0 {
+            self.maximized = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
         self.follow();
         self.keys(ctx);

@@ -10,6 +10,8 @@ use std::{
 #[serde(default)]
 pub struct Settings {
     pub book: Option<String>,
+    /// Папка, из которой в последний раз выбирали книгу.
+    pub library: Option<String>,
     pub voice: Option<String>,
     /// Быстрое качество вместо полного.
     pub fast: bool,
@@ -23,7 +25,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { book: None, voice: None, fast: false, next_file: true, records: None, font: 20.0, window: None, places: BTreeMap::new() }
+        Self { book: None, library: None, voice: None, fast: false, next_file: true, records: None, font: 20.0, window: None, places: BTreeMap::new() }
     }
 }
 

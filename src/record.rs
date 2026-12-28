@@ -59,6 +59,11 @@ impl Shared {
     }
 }
 
+/// Главы идут в запись по порядку имён, как бы их ни выбрали.
+pub fn sort(files: &mut [PathBuf]) {
+    files.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+}
+
 /// Все .txt папки по порядку имён.
 pub fn chapters(folder: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(folder)
@@ -68,7 +73,7 @@ pub fn chapters(folder: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")))
         .collect();
-    found.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+    sort(&mut found);
     found
 }
 
