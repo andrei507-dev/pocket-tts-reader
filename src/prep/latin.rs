@@ -33,6 +33,8 @@ rx!(GERMAN_Z, r"(?<![a-zäöü])s(?=[aeiouäöüy])|(?<=[aeiouäöüyln])s(?=[ae
 rx!(GERMAN_H, r"(?<=[aeiouäöü])h(?![aeiouäöü])");
 rx!(SOFT_C, r"c(?=[eiy])");
 rx!(LATIN, r"\p{Latin}");
+// Несколько слов подряд целиком из заглавных: THE NIGHT WE LOST HIM.
+rx!(CAPITALS, r#"(?<![\p{L}\d'’-])[A-Z]+(?:['’][A-Z]+)*(?:[ ,.!?…:;&"“”«»–—-]+[A-Z]+(?:['’][A-Z]+)*)+(?![\p{L}\d'’])"#);
 
 fn count(re: &Regex, text: &str) -> usize {
     re.find_iter(text).count()
@@ -123,7 +125,31 @@ impl Latin {
         words.iter().filter(|w| self.english.contains_key(*w)).count() * 2 >= words.len()
     }
 
+    /// Слово есть в словаре и читается словом, а не по буквам, как FBI и DVD.
+    fn is_word(&self, word: &str) -> bool {
+        if word.len() == 1 {
+            return word == "a" || word == "i";
+        }
+        let bare = |s: &str| s.split_whitespace().map(|p| p.trim_end_matches(|c: char| c.is_ascii_digit())).collect::<String>();
+        let letter = |c: char| if c == 'a' { "EY".into() } else { self.english.get(&c.to_string()).map_or(String::new(), |s| bare(s)) };
+        self.english.get(word).is_some_and(|s| !s.is_empty() && bare(s) != word.chars().map(letter).collect::<String>())
+    }
+
+    /// Где в тексте английские фразы заглавными буквами; ряды сокращений сюда не попадают.
+    fn capital_phrases(&self, text: &str) -> Vec<(usize, usize)> {
+        CAPITALS.find_iter(text).flatten()
+            .filter(|m| {
+                let words: Vec<String> = all(&WORDS, m.as_str()).iter().map(|w| w.to_lowercase().replace('’', "'")).collect();
+                let known = words.iter().filter(|w| self.is_word(w)).count();
+                // При немецких признаках («ll», «ie») словарь должен знать три слова из четырёх, иначе хватит половины.
+                known >= 2 && if looks_german(m.as_str()) { known * 4 >= words.len() * 3 } else { known * 2 >= words.len() }
+            })
+            .map(|m| (m.start(), m.end()))
+            .collect()
+    }
+
     pub fn run(&self, text: &str) -> String {
+        let phrases = self.capital_phrases(text);
         sub(&self.pattern, text, |m| {
             let word = group(m, 0);
             let key: String = word.nfc().collect::<String>().to_lowercase();
@@ -140,6 +166,16 @@ impl Latin {
             let (start, end) = span(m);
             let context = &text[start - before(text, start, 60).len()..end + after(text, end, 60).len()];
             let upper = is_upper(word);
+            if let Some(phrase) = phrases.iter().find(|p| p.0 <= start && end <= p.1) {
+                // US ARMY — сокращение, LOST US — слово.
+                if self.is_word(&base) && !(base == "us" && phrase.0 == start) && let Some(spoken) = self.reading(&base) {
+                    return if base == "i" { "ай".into() } else { spoken };
+                }
+                // Имени нет в словаре: читается по правилам, а не по буквам.
+                if base.len() > 3 && !self.english.contains_key(&base) && base.contains(|c| "aeiouy".contains(c)) {
+                    return by_table(&sub(&SOFT_C, &base.replace('\'', ""), |_| "s".into()), SOUNDS);
+                }
+            }
             if !(upper && base.chars().count() <= 3) && self.looks_english(context, &base) && let Some(spoken) = self.reading(&base) {
                 return spoken;
             }
@@ -231,4 +267,23 @@ fn from_sounds(sounds: &str) -> String {
     }
     let word = out.concat();
     if list.iter().filter(|s| s.1 != ' ').count() <= 1 { word.replace('+', "") } else { word }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capital_phrases_are_words_and_abbreviations_are_letters() {
+        let latin = Latin::open("", Path::new("data/cmudict/cmudict.dict")).unwrap();
+        let same = |capitals: &str, small: &str| assert_eq!(latin.run(capitals), latin.run(small), "{capitals}");
+        same("THE NIGHT WE LOST HIM", "the night we lost him");
+        same("Надпись: «DO NOT ENTER!»", "Надпись: «do not enter!»");
+        assert_eq!(latin.run("WE WILL KILL THE BELL"), "уи уил кил зэ бел");
+        same("DON’T LOOK AT US", "don’t look at us");
+        assert_eq!(latin.run("FBI, CIA, DVD"), "эф-би-ай, си-ай-эй, ди-ви-ди");
+        assert_eq!(latin.run("BR CI B"), "би-ар си-ай би");
+        assert!(latin.run("US ARMY").starts_with("ю-эс "));
+        assert!(latin.run("THE FBI STORY").contains(" эф-би-ай "));
+    }
 }
