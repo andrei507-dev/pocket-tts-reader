@@ -7,7 +7,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::prep::util::{no_yo, rx, sub};
 use crate::prep::{Prep, marks};
-use crate::{plan, text};
+use crate::links::Links;
+use crate::{book, plan, text};
 
 const SUFFIX: &str = " — для озвучки";
 
@@ -94,7 +95,29 @@ pub struct Done {
     pub count: usize,
 }
 
-pub fn save(book: &Path, ready: &str, titles: &[(String, String)]) -> Result<Done> {
+/// Где в исходном тексте начинаются эти главы. None — у главы нет своего куска исходного текста.
+fn originals<'a>(source: &'a str, ready: &str, starts: &[usize]) -> Option<Vec<&'a str>> {
+    let plain = |t: &str| t.lines().map(text::plain).collect::<Vec<_>>();
+    let links = Links::new(&plain(ready), &plain(source))?;
+    // Сколько букв стоит до каждой строки исходного текста и где она начинается.
+    let (mut lines, mut letters, mut at) = (Vec::new(), 0, 0);
+    for line in source.split_inclusive('\n') {
+        lines.push((letters, at));
+        letters += text::letters(&text::plain(line));
+        at += line.len();
+    }
+    let mut cuts = vec![0];
+    for &start in &starts[1..] {
+        let spoken = text::letters(&ready[..start]);
+        let (letter, _) = links.shown(spoken, spoken + 1)?;
+        cuts.push(lines[lines.partition_point(|l| l.0 <= letter) - 1].1);
+    }
+    cuts.push(source.len());
+    cuts.windows(2).map(|c| source.get(c[0]..c[1]).filter(|t| !t.trim().is_empty())).collect()
+}
+
+/// `source` — исходный текст книги: он ляжет рядом с главами, чтобы показывать его на экране.
+pub fn save(book: &Path, source: &str, ready: &str, titles: &[(String, String)]) -> Result<Done> {
     if ready.trim().is_empty() {
         bail!("В книге нет русского текста.");
     }
@@ -103,11 +126,16 @@ pub fn save(book: &Path, ready: &str, titles: &[(String, String)]) -> Result<Don
         parts[0].1 = title(book);
     }
     let folder = new_folder(book)?;
+    let shown = originals(source, ready, &parts.iter().map(|p| p.0).collect::<Vec<_>>());
+    if shown.is_some() {
+        std::fs::create_dir(folder.join(book::ORIGINALS)).context("Не создаётся папка с исходным текстом")?;
+    }
     let ends = parts.iter().skip(1).map(|p| p.0).chain([ready.len()]).collect::<Vec<_>>();
     let mut files = Vec::new();
     for (i, ((start, name), end)) in parts.iter().zip(ends).enumerate() {
         let file = folder.join(format!("{:03} - {}.txt", i + 1, safe_name(name, 60)));
-        std::fs::write(&file, &ready[*start..end])
+        let original = shown.as_ref().map_or(Ok(()), |s| std::fs::write(folder.join(book::ORIGINALS).join(file.file_name().unwrap()), s[i]));
+        original.and_then(|()| std::fs::write(&file, &ready[*start..end]))
             .with_context(|| format!("Сохранены не все главы. Неполная папка: {}", folder.display()))?;
         files.push(file);
     }
@@ -140,7 +168,7 @@ impl Job {
                     !mine.stop.load(Ordering::Relaxed)
                 });
                 match ready.filter(|_| !mine.stop.load(Ordering::Relaxed)) {
-                    Some(ready) => save(&book, &ready, &prep.titles(&titles)).map(Some),
+                    Some(ready) => save(&book, &source, &ready, &prep.titles(&titles)).map(Some),
                     None => Ok(None),
                 }
             };

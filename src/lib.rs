@@ -5,6 +5,7 @@ pub mod book;
 pub mod chapters;
 pub mod engine;
 pub mod fb2;
+pub mod links;
 pub mod mp3;
 pub mod plan;
 pub mod prep;

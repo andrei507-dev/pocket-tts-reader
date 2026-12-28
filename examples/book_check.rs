@@ -21,7 +21,7 @@ fn main() -> anyhow::Result<()> {
             println!("CH {} {name}", ready[..at].chars().count());
         }
     } else {
-        println!("{:?}", chapters::save(path, &ready, &prep.titles(&book.titles))?);
+        println!("{:?}", chapters::save(path, &source, &ready, &prep.titles(&book.titles))?);
     }
     Ok(())
 }
