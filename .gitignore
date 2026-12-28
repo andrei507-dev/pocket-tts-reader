@@ -1,0 +1,11 @@
+/target
+/custom_models
+/voices
+/runtime
+/output
+/*.exe
+/*.log
+# Место в книге и настройки: меняются при каждом чтении
+/settings.json
+# Модель ударений, 47 МБ
+/data/stress/silero_stress.safetensors
