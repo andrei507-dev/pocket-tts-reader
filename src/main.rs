@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use eframe::egui;
-use pocket_tts_reader::{app::App, settings::Settings};
+use pocket_tts_reader::{app::App, link, settings::Settings};
 use std::path::{Path, PathBuf};
 
 /// Папка программы: где лежит custom_models — рядом с exe или выше (при запуске из target).
@@ -12,6 +12,10 @@ fn root() -> PathBuf {
 
 fn main() -> eframe::Result {
     let root = root();
+    let letter = link::asked(std::env::args_os().skip(1));
+    if link::deliver(&root, &letter) {
+        return Ok(()); // книгу показало уже открытое окно
+    }
     let log = root.join("reader_error.log");
     std::panic::set_hook(Box::new(move |info| {
         let _ = std::fs::write(&log, format!("{info}\n{}", std::backtrace::Backtrace::force_capture()));
@@ -28,6 +32,5 @@ fn main() -> eframe::Result {
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    let open = std::env::args_os().nth(1).map(PathBuf::from);
-    eframe::run_native("Pocket-TTS Reader", options, Box::new(move |cc| Ok(Box::new(App::new(cc, root, settings, warning, open)))))
+    eframe::run_native("Pocket-TTS Reader", options, Box::new(move |cc| Ok(Box::new(App::new(cc, root, settings, warning, letter)))))
 }

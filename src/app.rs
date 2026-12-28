@@ -2,7 +2,9 @@
 use crate::{
     book::{Book, Place},
     chapters::{self, Job},
+    copies,
     engine::Precision,
+    link::{self, Letter, Letters},
     reader::{Event, Reader, Setup, Status},
     record,
     settings::{self, Settings},
@@ -54,6 +56,8 @@ pub struct App {
     waiting: bool,
     /// Глава, которая читается, в книге, открытой целиком.
     reading: usize,
+    /// Книги из Сортировщика и Проводника.
+    letters: Option<Letters>,
 }
 
 /// Окошко «Записать в MP3».
@@ -135,7 +139,7 @@ fn at(galley: &egui::Galley, column: usize) -> egui::Rect {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, root: PathBuf, settings: Settings, warning: Option<String>, open: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext, root: PathBuf, settings: Settings, warning: Option<String>, letter: Letter) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let fonts = std::env::var_os("WINDIR").map_or("C:\\Windows".into(), PathBuf::from).join("Fonts");
@@ -175,6 +179,7 @@ impl App {
             job: None,
             waiting: false,
             reading: 0,
+            letters: Letters::listen(&root, cc.egui_ctx.clone()),
             settings,
             root,
         };
@@ -182,9 +187,14 @@ impl App {
         if app.model.is_none() {
             app.error = Some(format!("В папке {} нет модели с подпапкой onnx.", app.root.join("custom_models").display()));
         }
-        let last = app.settings.book.as_ref().map(|b| settings::restore(&app.root, b)).filter(|p| p.is_file());
-        if let Some(path) = open.or(last) {
-            app.open(&path, false);
+        let last = app.settings.book.as_ref().map(|b| settings::restore(&app.root, b)).filter(|p| copies::has(&app.root, p) || p.is_file());
+        if letter.book.is_some() {
+            app.receive(letter);
+        } else if let Some(path) = last {
+            app.open_book(&path, false, true);
+        }
+        if !app.reader.silent {
+            link::leave_address();
         }
         if let Some(setup) = app.setup() {
             app.reader.warm(setup);
@@ -225,12 +235,36 @@ impl App {
         }
     }
 
+    /// Книга из Сортировщика или Проводника, иногда с просьбой сразу читать.
+    fn receive(&mut self, letter: Letter) {
+        let Some(path) = letter.book else { return };
+        if self.reader.recording().active {
+            self.error = Some("Идёт запись в MP3. Когда она закончится или вы её остановите, откройте книгу ещё раз.".into());
+            return;
+        }
+        self.ask = None;
+        let same = self.book.as_ref().is_some_and(|b| settings::key(&self.root, &b.path) == settings::key(&self.root, &path));
+        if !same && !self.open(&path, false) || !letter.read {
+            return;
+        }
+        match self.reader.view().status {
+            Status::Idle => self.play(),
+            Status::Paused => self.reader.toggle_pause(),
+            _ => {}
+        }
+    }
+
     fn open(&mut self, path: &Path, from_start: bool) -> bool {
+        self.open_book(path, from_start, false)
+    }
+
+    /// `quick` — сетевую книгу брать из копии, не дожидаясь сети.
+    fn open_book(&mut self, path: &Path, from_start: bool, quick: bool) -> bool {
         if self.reader.recording().active {
             return false;
         }
         let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
-        let book = match Book::open(&path) {
+        let book = match copies::open(&self.root, &path, quick) {
             Ok(book) => book,
             Err(error) => {
                 self.error = Some(format!("{error:#}"));
@@ -858,6 +892,13 @@ impl eframe::App for App {
         if !self.maximized && ctx.cumulative_pass_nr() > 0 {
             self.maximized = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+        if let Some(letter) = self.letters.as_ref().and_then(Letters::last) {
+            if ctx.input(|i| i.viewport().minimized) == Some(true) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.receive(letter);
         }
         self.prepared();
         self.follow();

@@ -13,7 +13,7 @@ use crate::prep::util::{no_yo, rx, sub};
 use crate::prep::{Prep, marks};
 use crate::{plan, text};
 
-/// Столько подготовленных книг хранится, старые удаляются.
+/// Столько подготовленных книг и столько же копий сетевых хранится, старые удаляются.
 const KEEP: usize = 40;
 
 /// Одинаково ли читаются две строки: без ударений, знаков, регистра и «ё».
@@ -115,10 +115,16 @@ fn keep(path: &Path, ready: &Ready) -> Result<()> {
     let draft = path.with_extension("tmp");
     std::fs::write(&draft, serde_json::to_vec(ready)?)?;
     std::fs::rename(&draft, path)?;
+    trim(folder)?;
+    Ok(())
+}
+
+/// Оставляет в папке свежие файлы, самые старые удаляет.
+pub fn trim(folder: &Path) -> std::io::Result<()> {
     let mut files: Vec<_> = std::fs::read_dir(folder)?
         .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .filter(|e| !["lock", "tmp"].iter().any(|x| e.path().extension().is_some_and(|own| own == *x)))
+        .filter_map(|e| Some((e.metadata().ok().filter(|m| m.is_file())?.modified().ok()?, e.path())))
         .collect();
     files.sort();
     let extra = files.len().saturating_sub(KEEP);
