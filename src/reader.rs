@@ -52,7 +52,7 @@ struct Job {
 enum Message {
     Warm(Setup),
     Read(Job),
-    Record { setup: Setup, files: Vec<PathBuf>, folder: PathBuf, stop: Arc<AtomicBool> },
+    Record { setup: Setup, items: Vec<record::Item>, folder: PathBuf, stop: Arc<AtomicBool> },
 }
 
 struct Chunk {
@@ -251,11 +251,11 @@ impl Reader {
     }
 
     /// Записывает главы в MP3. Чтение вслух на это время останавливается.
-    pub fn record(&mut self, setup: Setup, files: Vec<PathBuf>, folder: PathBuf) {
+    pub fn record(&mut self, setup: Setup, items: Vec<record::Item>, folder: PathBuf) {
         self.stop();
         self.record_stop = Arc::default();
-        *self.recording.lock() = record::Progress { active: true, number: (1, files.len()), ..Default::default() };
-        let _ = self.send.send(Message::Record { setup, files, folder, stop: self.record_stop.clone() });
+        *self.recording.lock() = record::Progress { active: true, number: (1, items.len()), ..Default::default() };
+        let _ = self.send.send(Message::Record { setup, items, folder, stop: self.record_stop.clone() });
     }
 
     pub fn recording(&self) -> record::Progress {
@@ -445,10 +445,10 @@ fn work(shared: &Shared, progress: &record::Shared, receive: &mpsc::Receiver<Mes
                     warm = Warm::default();
                 }
             }
-            Message::Record { setup, files, folder, stop } => {
+            Message::Record { setup, items, folder, stop } => {
                 let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     let (engine, voice) = warm.get(runtime, &setup)?;
-                    record::run(progress, engine, voice, &SpeechRules::load(rules), &files, &folder, &stop)
+                    record::run(progress, engine, voice, &SpeechRules::load(rules), items, &folder, &stop)
                 }));
                 let result = result.unwrap_or_else(|_| {
                     warm = Warm::default();

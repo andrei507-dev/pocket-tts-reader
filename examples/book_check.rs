@@ -1,5 +1,5 @@
-//! Книга целиком без окна: `book_check <книга> [эталон.json]` — разбор, подготовка, папка глав.
-//! С эталоном сверяет текст FB2 и готовый текст с v.4 и ничего не пишет.
+//! Книга целиком без окна: `book_check <книга> [эталон.json]` — разбор, подготовка, главы.
+//! С эталоном сверяет текст FB2 и готовый текст с v.4.
 use std::{path::Path, time::Instant};
 
 use pocket_tts_reader::{book::Book, chapters, prep::Prep};
@@ -8,7 +8,7 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (t, path) = (Instant::now(), Path::new(&args[0]));
     let book = Book::open(path)?;
-    println!("{}: строк {}, подготовлен: {}, заголовков FB2: {}, {:.2?}", args[0], book.lines.len(), book.prepared(), book.titles.len(), t.elapsed());
+    println!("{}: строк {}, подготовлен: {}, заголовков FB2: {}, {:.2?}", args[0], book.lines.len(), book.ready, book.titles.len(), t.elapsed());
     let source = book.source();
     let prep = Prep::open(Path::new("."))?;
     let ready = prep.run(&source, &|_, _| true).unwrap();
@@ -21,7 +21,7 @@ fn main() -> anyhow::Result<()> {
             println!("CH {} {name}", ready[..at].chars().count());
         }
     } else {
-        println!("{:?}", chapters::save(path, &source, &ready, &prep.titles(&book.titles))?);
+        chapters::find(&ready, &prep.titles(&book.titles)).iter().for_each(|c| println!("{} {}", c.0, c.1));
     }
     Ok(())
 }

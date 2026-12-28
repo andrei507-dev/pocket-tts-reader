@@ -1,19 +1,28 @@
 //! Книга в окне: чистый текст строк, место указателя и связь фраз с текстом.
-use crate::{fb2, links::Links, plan, text};
+use crate::{chapters::Ready, fb2, links::Links, plan, text};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
 /// Место в тексте: строка файла и знак чистой строки.
 pub type Place = (usize, usize);
 
-/// Папка рядом с подготовленными главами: их исходный текст под теми же именами.
-pub const ORIGINALS: &str = "оригинал";
+/// Папка рядом с главами, подготовленными 28.12.2026: их исходный текст под теми же именами.
+const ORIGINALS: &str = "оригинал";
 
 /// Строки без знаков ударения.
 struct Lines {
     lines: Vec<String>,
     /// Сколько букв стоит до каждой строки; последний элемент — всего.
     before: Vec<usize>,
+}
+
+/// Глава книги, открытой целиком.
+pub struct Chapter {
+    pub name: String,
+    /// Первая строка для голоса.
+    line: usize,
+    /// Где глава начинается на экране.
+    pub place: Place,
 }
 
 pub struct Book {
@@ -27,6 +36,10 @@ pub struct Book {
     voice: Option<(Lines, Links)>,
     /// Заголовки глав, размеченные в FB2.
     pub titles: Vec<String>,
+    /// Главы книги, открытой целиком. Пусто — это одна готовая глава или книга ещё не подготовлена.
+    pub chapters: Vec<Chapter>,
+    /// Можно читать: ударения расставлены.
+    pub ready: bool,
 }
 
 fn decode(data: &[u8]) -> String {
@@ -92,12 +105,28 @@ impl Book {
     /// На экране — исходный текст, читается по-прежнему подготовленный.
     pub fn showing(mut self, original: &str) -> Self {
         let shown = Lines::new(&split(original));
-        if let Some(links) = Links::new(&self.lines, &shown.lines) {
+        if let Some(links) = Links::new(&self.lines, &shown.lines).filter(Links::alike) {
             let lines = std::mem::replace(&mut self.lines, shown.lines);
             let before = std::mem::replace(&mut self.before, shown.before);
             self.voice = Some((Lines { lines, before }, links));
         }
         self
+    }
+
+    /// Книга целиком: на экране `source`, для голоса — подготовленный текст с главами.
+    pub fn whole(path: &Path, source: &str, ready: &Ready, titles: Vec<String>) -> Result<Self> {
+        let (raw, shown) = (split(&ready.text), Lines::new(&split(source)));
+        let voice = Lines::new(&raw);
+        let links = Links::new(&voice.lines, &shown.lines).context("В книге нет русского текста.")?;
+        let chapters = ready.chapters.iter().map(|(start, name)| {
+            let line = ready.text[..*start].matches('\n').count();
+            let letter = voice.before[line];
+            let first = if line == 0 { None } else { links.shown(letter, letter + 1) };
+            Chapter { name: name.clone(), line, place: first.map_or((0, 0), |(letter, _)| (shown.place(letter).0, 0)) }
+        });
+        let chapters = chapters.collect();
+        let Lines { lines, before } = shown;
+        Ok(Self { path: path.into(), lines, before, raw, voice: Some((voice, links)), titles, chapters, ready: true })
     }
 
     /// На экране исходный текст, а не подготовленный.
@@ -108,11 +137,13 @@ impl Book {
     pub fn new(path: &Path, source: &str) -> Self {
         let raw = split(source);
         let Lines { lines, before } = Lines::new(&raw);
-        Self { path: path.into(), lines, raw, before, voice: None, titles: Vec::new() }
+        let mut book = Self { path: path.into(), lines, raw, before, voice: None, titles: Vec::new(), chapters: Vec::new(), ready: false };
+        book.ready = book.prepared();
+        book
     }
 
     /// Ударения стоят во многих словах, а не в отдельных: их мог поставить и сам автор.
-    pub fn prepared(&self) -> bool {
+    fn prepared(&self) -> bool {
         let words: usize = self.raw.iter().map(|l| l.split_whitespace().count()).sum();
         let marks: usize = self.raw.iter().map(|l| text::stressed(l).matches('\u{301}').count()).sum();
         marks > 0 && marks * 5 >= words
@@ -120,7 +151,7 @@ impl Book {
 
     /// Текст файла как есть, для подготовки.
     pub fn source(&self) -> String {
-        self.raw.join("\n")
+        self.raw.iter().map(|l| format!("{l}\n")).collect()
     }
 
     /// Ближайшее начало предложения не дальше указателя.
@@ -128,7 +159,24 @@ impl Book {
         sentence_start(&self.lines, place)
     }
 
-    /// Текст для голоса с этого места экрана и сколько букв для голоса стоит до него.
+    /// Глава, в которой стоит это место экрана.
+    pub fn chapter_at(&self, place: Place) -> usize {
+        self.chapters.partition_point(|c| c.place <= place).saturating_sub(1)
+    }
+
+    /// Глава, в которой стоит эта буква для голоса.
+    pub fn chapter_of(&self, letter: usize) -> usize {
+        let Some((voice, _)) = &self.voice else { return 0 };
+        self.chapters.partition_point(|c| voice.before[c.line] <= letter).saturating_sub(1)
+    }
+
+    /// Текст главы для голоса и сколько букв стоит до него.
+    pub fn chapter_text(&self, index: usize) -> (String, usize) {
+        let before = self.voice.as_ref().map_or(&self.before, |v| &v.0.before);
+        self.raw_from((self.chapters.get(index).map_or(0, |c| c.line), 0), before)
+    }
+
+    /// Текст для голоса с этого места экрана до конца главы и сколько букв для голоса стоит до него.
     pub fn text_from(&self, place: Place) -> (String, usize) {
         let Some((voice, links)) = self.voice.as_ref().filter(|_| place != (0, 0)) else {
             return self.raw_from(place, &self.before);
@@ -154,7 +202,9 @@ impl Book {
         // «+» перед ударной гласной остаётся с ней.
         let cut = if raw[..cut].ends_with('+') { cut - 1 } else { cut };
         let mut result = raw[cut..].to_owned();
-        for next in &self.raw[line + 1..] {
+        let chapter = self.chapters.partition_point(|c| c.line <= line);
+        let end = self.chapters.get(chapter).map_or(self.raw.len(), |c| c.line);
+        for next in &self.raw[line + 1..end] {
             result.push('\n');
             result.push_str(next);
         }
@@ -274,7 +324,17 @@ mod tests {
         // Две строки подряд, и в обеих одни числа.
         let book = Book::new(Path::new("x.txt"), "Глав+а п+ервая\n\nДв+е т+ысячи седьм+ой год\n\nОн шёл дом+ой.").showing("1\n\n2007 год\n\nОн шел домой.");
         assert_eq!((book.span(0, 12), book.span(12, 32)), (Some((0, 0, 1)), Some((2, 0, 8))));
+        // Книга целиком: чтение останавливается в конце главы.
+        let ready = Ready { text: "Нач+ало кн+иги.\n\nГлав+а п+ервая\n\nТекст од+ин.\n\nГлав+а втор+ая\n\nТекст два.".into(), chapters: vec![] };
+        let at = |t: &str| ready.text.find(t).unwrap();
+        let ready = Ready { chapters: vec![(0, "Начало".into()), (at("Глав+а п"), "1".into()), (at("Глав+а в"), "2".into())], text: ready.text.clone() };
+        let book = Book::whole(Path::new("x.fb2"), "Начало книги.\n\n1\n\nТекст один.\n\n2\n\nТекст два.", &ready, vec![]).unwrap();
+        assert_eq!(book.chapters.iter().map(|c| c.place).collect::<Vec<_>>(), [(0, 0), (2, 0), (6, 0)]);
+        assert_eq!(book.text_from((4, 0)).0.trim_end(), "Текст од+ин.");
+        assert_eq!(book.text_from((0, 0)).0.trim_end(), "Нач+ало кн+иги.");
+        let (text, base) = book.chapter_text(2);
+        assert_eq!((text.as_str(), book.chapter_of(base), book.chapter_at((5, 0))), ("Глав+а втор+ая\n\nТекст два.", 2, 1));
         // Чужой текст вместо исходного не показывается.
-        assert!(!Book::new(Path::new("x.txt"), ready).showing("Совсем другая книга о другом").original());
+        assert!(!Book::new(Path::new("x.txt"), &ready.text).showing("Совсем другая книга о другом").original());
     }
 }

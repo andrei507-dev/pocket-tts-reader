@@ -1,5 +1,5 @@
 //! Запись без окна: record_check ПАПКА full|fast ОСТАНОВИТЬ_ЧЕРЕЗ_С ГЛАВА.txt…
-use pocket_tts_reader::{engine::Precision, reader::*};
+use pocket_tts_reader::{engine::Precision, reader::*, record::{Item, Source}};
 use std::time::{Duration, Instant};
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -8,7 +8,7 @@ fn main() {
     let mut reader = Reader::new("runtime/onnxruntime.dll".into(), "custom_speech.txt".into(), true);
     let setup = Setup { model: "custom_models/Shtorm_PocketTTS_RU_v2_fast".into(), voice, precision };
     let begin = Instant::now();
-    reader.record(setup, args[3..].iter().map(Into::into).collect(), args[0].clone().into());
+    reader.record(setup, args[3..].iter().map(|a| Item { name: std::path::Path::new(a).file_stem().unwrap().to_string_lossy().into(), source: Source::File(a.into()) }).collect(), args[0].clone().into());
     let mut tick = 0;
     let report = loop {
         std::thread::sleep(Duration::from_millis(100));

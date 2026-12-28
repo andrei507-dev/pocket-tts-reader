@@ -1,7 +1,7 @@
 //! Окно читалки.
 use crate::{
     book::{Book, Place},
-    chapters::Job,
+    chapters::{self, Job},
     engine::Precision,
     reader::{Event, Reader, Setup, Status},
     record,
@@ -50,15 +50,19 @@ pub struct App {
     maximized: bool,
     /// Идёт подготовка книги.
     job: Option<Job>,
+    /// F5 уже нажата: чтение начнётся, как только книга будет готова.
+    waiting: bool,
+    /// Глава, которая читается, в книге, открытой целиком.
+    reading: usize,
 }
 
 /// Окошко «Записать в MP3».
 struct Ask {
-    /// Вся папка, а не выбранные файлы.
-    folder: bool,
-    /// Выбранные файлы; сначала это открытая глава.
-    picked: Vec<PathBuf>,
-    chapters: Vec<PathBuf>,
+    items: Vec<(record::Item, bool)>,
+    /// Последняя тронутая галочка: щелчок с Shift отмечает всё до неё.
+    last: usize,
+    /// Прокрутить список к открытой главе.
+    show: bool,
     again: bool,
 }
 
@@ -98,6 +102,18 @@ fn duration(time: Duration) -> String {
 
 fn stem(path: &Path) -> String {
     path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Что можно записать: главы книги или файлы папки с готовыми главами. Отмечена открытая глава.
+fn items(book: &Book, pointer: Place) -> Vec<(record::Item, bool)> {
+    use record::{Item, Source};
+    if book.chapters.is_empty() {
+        let files = book.path.parent().map(record::chapters).unwrap_or_default();
+        return files.into_iter().map(|f| (Item { name: stem(&f), source: Source::File(f.clone()) }, f == book.path)).collect();
+    }
+    let current = book.chapter_at(pointer);
+    let name = |i: usize| format!("{:03} - {}", i + 1, chapters::safe_name(&book.chapters[i].name, 60));
+    (0..book.chapters.len()).map(|i| (Item { name: name(i), source: Source::Text(book.chapter_text(i).0) }, i == current)).collect()
 }
 
 fn galley(ui: &egui::Ui, line: &str, size: f32, width: f32, mark: Option<(usize, usize)>) -> Arc<egui::Galley> {
@@ -157,6 +173,8 @@ impl App {
             closing: false,
             maximized: false,
             job: None,
+            waiting: false,
+            reading: 0,
             settings,
             root,
         };
@@ -223,7 +241,9 @@ impl App {
         let place = self.settings.places.get(&settings::key(&self.root, &path)).copied();
         self.pointer = place.filter(|p| !from_start && p.0 < book.lines.len()).unwrap_or((0, 0));
         self.settings.book = Some(settings::store(&self.root, &path));
-        self.note = if book.prepared() { String::new() } else { "Текст без ударений: нажмите «Подготовить»".into() };
+        self.note.clear();
+        self.waiting = false;
+        self.job = (!book.ready).then(|| Job::start(self.root.clone(), path.clone(), book.source(), book.titles.clone()));
         self.page = Page { target: Some(Target::Show(self.pointer)), ..Page::default() };
         (self.phrase, self.spoken, self.moved) = (None, None, false);
         self.book = Some(book);
@@ -253,36 +273,18 @@ impl App {
         known.or_else(|| Some(self.book.as_ref()?.path.parent()?.into())).unwrap_or_else(|| self.root.clone())
     }
 
-    fn prepare(&mut self) {
-        if let Some(book) = &self.book {
-            self.job = Some(Job::start(self.root.clone(), book.path.clone(), book.source(), book.titles.clone()));
-        }
-    }
-
-    /// Окошко подготовки; готовая книга открывается с первой главы.
-    fn prepare_window(&mut self, ctx: &egui::Context) {
-        let Some(job) = &self.job else { return };
-        egui::Modal::new("prepare".into()).show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.label("Готовлю книгу к озвучиванию…");
-            ui.add_space(6.0);
-            ui.add(egui::ProgressBar::new(job.share()).show_percentage());
-            ui.add_space(8.0);
-            if ui.button("Отмена").clicked() {
-                job.stop();
-            }
-        });
-        let Some(result) = job.take() else { return };
+    /// Книга подготовилась в фоне: на экране то же самое, но теперь её можно читать.
+    fn prepared(&mut self) {
+        let Some(result) = self.job.as_ref().and_then(Job::take) else { return };
         self.job = None;
+        let waiting = std::mem::take(&mut self.waiting);
         match result {
-            Ok(Some(done)) => {
-                let name = done.folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                if self.open(&done.first, true) {
-                    self.done = Some(format!("Книга готова. Файлов с главами: {}.\nПапка рядом с книгой: {name}\n\nОткрыта первая глава, F5 — читать.", done.count));
+            Ok(book) => {
+                self.book = Some(book);
+                if waiting {
+                    self.play();
                 }
-                self.recorded = Some(done.folder);
             }
-            Ok(None) => self.note = "Подготовка отменена".into(),
             Err(error) => self.error = Some(format!("{error:#}")),
         }
     }
@@ -302,17 +304,30 @@ impl App {
             return;
         }
         let Some(book) = &self.book else { return };
+        if !book.ready {
+            // После ошибки подготовки F5 пробует ещё раз.
+            if self.job.is_none() {
+                self.job = Some(Job::start(self.root.clone(), book.path.clone(), book.source(), book.titles.clone()));
+            }
+            self.waiting = true;
+            return;
+        }
+        let place = book.sentence_start(self.pointer);
+        let (source, base) = book.text_from(place);
+        self.start(source, base, place);
+    }
+
+    fn start(&mut self, source: String, base: usize, place: Place) {
         let Some(setup) = self.setup() else {
             self.error = Some("Не выбран голос: положите образец в папку voices или выберите файл.".into());
             return;
         };
-        let place = book.sentence_start(self.pointer);
-        let (source, base) = book.text_from(place);
         if text::letters(&source) == 0 {
-            self.note = "Дальше в файле нет текста".into();
+            self.note = "Дальше нет текста".into();
             return;
         }
         self.pointer = place;
+        self.reading = self.book.as_ref().map_or(0, |b| b.chapter_of(base));
         (self.moved, self.phrase, self.spoken) = (false, None, None);
         self.note.clear();
         if let Err(error) = self.reader.start(setup, source, base) {
@@ -322,6 +337,7 @@ impl App {
     }
 
     fn stop(&mut self) {
+        self.waiting = false;
         if self.reader.active() {
             self.reader.stop();
             self.note = "Остановлено".into();
@@ -338,9 +354,23 @@ impl App {
             }
             Some(Event::Finished) => {
                 self.phrase = None;
+                let next = self.reading + 1;
+                let chapter = self.book.as_ref().and_then(|b| Some((b.chapters.get(next)?.place, b.chapter_text(next))));
+                if let Some((place, (source, base))) = chapter {
+                    // Указатель, поставленный во время чтения, остаётся на месте.
+                    if self.settings.next_file {
+                        self.start(source, base, place);
+                    } else {
+                        if !std::mem::take(&mut self.moved) {
+                            self.pointer = place;
+                        }
+                        self.note = "Глава дочитана".into();
+                    }
+                    return;
+                }
                 self.pointer = (0, 0); // дочитанная глава в следующий раз начнётся сначала
                 self.remember();
-                let next = self.book.as_ref().and_then(Book::next_file).filter(|_| self.settings.next_file);
+                let next = self.book.as_ref().filter(|b| b.chapters.is_empty()).and_then(Book::next_file).filter(|_| self.settings.next_file);
                 if next.is_some_and(|path| self.open(&path, true)) {
                     self.play();
                 } else {
@@ -361,7 +391,7 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
-        if self.error.is_some() || self.ask.is_some() || self.done.is_some() || self.closing || self.job.is_some() {
+        if self.error.is_some() || self.ask.is_some() || self.done.is_some() || self.closing {
             return;
         }
         let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
@@ -402,15 +432,37 @@ impl App {
             if ui.button("Открыть книгу…").on_hover_text("TXT, FB2 или FB2 в zip · Ctrl+O").clicked() {
                 self.choose_book();
             }
-            let raw = self.book.as_ref().is_some_and(|b| !b.prepared());
-            let idle = !self.reader.active() && !self.reader.recording().active;
-            if ui
-                .add_enabled(raw && idle, egui::Button::new("Подготовить"))
-                .on_hover_text("Расставить ударения и «ё», прочитать числа словами и разделить книгу на главы.\nСама книга не меняется, рядом появится папка «… — для озвучки».")
-                .on_disabled_hover_text(if raw { "Сначала остановите чтение или запись" } else { "Нужна книга, которая ещё не подготовлена" })
-                .clicked()
-            {
-                self.prepare();
+            let current = self.book.as_ref().map_or(0, |b| b.chapter_at(self.pointer));
+            let list = self.book.as_ref().map_or(&[][..], |b| &b.chapters);
+            if list.len() > 1 {
+                let mut chosen = None;
+                ui.label("Глава:");
+                egui::ComboBox::from_id_salt("chapter")
+                    .width(260.0)
+                    .height(600.0)
+                    .truncate()
+                    .selected_text(&list[current].name)
+                    .show_ui(ui, |ui| {
+                        // Первый показ списка: прокрутить к текущей главе.
+                        let pass = ui.ctx().cumulative_pass_nr();
+                        let id = egui::Id::new("chapters_shown");
+                        let opened = ui.data(|d| d.get_temp::<u64>(id)).is_none_or(|last| last + 1 < pass);
+                        ui.data_mut(|d| d.insert_temp(id, pass));
+                        for (i, chapter) in list.iter().enumerate() {
+                            let row = ui.selectable_label(i == current, &chapter.name);
+                            if i == current && opened {
+                                row.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if row.clicked() {
+                                chosen = Some(chapter.place);
+                            }
+                        }
+                    });
+                if let Some(place) = chosen {
+                    self.pointer = place;
+                    self.page.target = Some(Target::Show(place));
+                    self.moved = self.reader.active();
+                }
             }
             ui.separator();
             ui.label("Голос:");
@@ -454,27 +506,33 @@ impl App {
         ui.horizontal(|ui| {
             let jump = active && self.moved;
             let label = if jump { "▶ Читать отсюда" } else { "▶ Читать" };
-            if ui.add_enabled(self.book.is_some() && (!active || jump), egui::Button::new(label)).on_hover_text("С предложения, где стоит указатель · F5").clicked() {
+            if ui.add_enabled(self.book.is_some() && !self.waiting && (!active || jump), egui::Button::new(label)).on_hover_text("С предложения, где стоит указатель · F5").clicked() {
                 self.play();
             }
             let pause = if view.status == Status::Paused { "Продолжить" } else { "Пауза" };
             if ui.add_enabled(active, egui::Button::new(pause)).on_hover_text("Пробел или F6").clicked() {
                 self.reader.toggle_pause();
             }
-            if ui.add_enabled(active, egui::Button::new("Стоп")).on_hover_text("Shift+F5 или Esc. Место сохраняется.").clicked() {
+            if ui.add_enabled(active || self.waiting, egui::Button::new("Стоп")).on_hover_text("Shift+F5 или Esc. Место сохраняется.").clicked() {
                 self.stop();
             }
-            let ready = self.book.is_some() && !active;
-            if ui.add_enabled(ready, egui::Button::new("Записать в MP3…")).on_disabled_hover_text("Сначала откройте книгу и остановите чтение").clicked() {
-                let current = self.book.as_ref().map(|b| b.path.clone());
-                let chapters = current.as_ref().and_then(|p| p.parent()).map(record::chapters).unwrap_or_default();
-                self.ask = Some(Ask { folder: false, picked: current.into_iter().collect(), chapters, again: false });
+            let ready = self.book.as_ref().is_some_and(|b| b.ready) && !active;
+            if ui.add_enabled(ready, egui::Button::new("Записать в MP3…")).on_disabled_hover_text("Нужна открытая книга. Остановите чтение и дождитесь, пока она подготовится").clicked() {
+                self.ask = self.book.as_ref().map(|b| Ask { items: items(b, self.pointer), last: 0, show: true, again: false });
             }
             ui.checkbox(&mut self.settings.next_file, "Потом следующая глава")
-                .on_hover_text("Дочитав файл, открыть следующий по имени .txt той же папки");
+                .on_hover_text("Дочитав главу, сразу читать следующую");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let state = match view.status {
-                    Status::Idle => return ui.label(&self.note),
+                    Status::Idle => {
+                        return match &self.job {
+                            Some(job) => {
+                                let start = if self.waiting { "Готовлю книгу, чтение начнётся само" } else { "Готовлю книгу" };
+                                ui.label(format!("{start} · {:.0}%", job.share() * 100.0))
+                            }
+                            None => ui.label(&self.note),
+                        };
+                    }
                     Status::Loading => "Загрузка модели и голоса…",
                     Status::Buffering => "Готовлю следующие фразы…",
                     Status::Playing => "Чтение",
@@ -592,13 +650,18 @@ impl App {
         self.settings.records.as_ref().map_or(self.root.join("output"), |f| settings::restore(&self.root, f))
     }
 
-    /// Куда писать: папка записей и в ней папка книги, из которой взяты главы.
+    /// Куда писать: папка записей и в ней папка книги.
     fn record_folder(&self) -> PathBuf {
         let base = self.records();
-        let picked = self.ask.as_ref().filter(|a| !a.folder).and_then(|a| a.picked.first());
-        let book = picked.or(self.book.as_ref().map(|b| &b.path)).and_then(|p| p.parent()?.file_name());
+        let Some(book) = &self.book else { return base };
+        if !book.chapters.is_empty() {
+            let name = chapters::safe_name(&chapters::title(&book.path), 70);
+            // Сюда писались главы этой книги, когда она готовилась в отдельную папку.
+            let earlier = base.join(format!("{name} — для озвучки"));
+            return if earlier.is_dir() { earlier } else { base.join(name) };
+        }
         // Книга одним файлом лежит прямо в output версии v.4: своя папка ей не нужна.
-        match book {
+        match book.path.parent().and_then(|p| p.file_name()) {
             Some(name) if name != "output" => base.join(name),
             _ => base,
         }
@@ -671,68 +734,83 @@ impl App {
 
     fn ask_window(&mut self, ctx: &egui::Context) {
         let folder = self.record_folder();
-        let (Some(ask), Some(book)) = (&mut self.ask, &self.book) else { return };
-        let (mut start, mut close, mut browse, mut pick) = (None, false, false, false);
+        let Some(ask) = &mut self.ask else { return };
+        let (mut start, mut close, mut browse) = (None, false, false);
         let modal = egui::Modal::new("record".into()).show(ctx, |ui| {
             ui.set_width(560.0);
             ui.heading("Записать в MP3");
             ui.add_space(6.0);
+            let done: Vec<bool> = ask.items.iter().map(|(item, _)| record::target(&folder, &item.name).exists()).collect();
             ui.horizontal(|ui| {
-                ui.radio_value(&mut ask.folder, false, format!("Выбранные файлы: {}", ask.picked.len()));
-                pick = ui.button("Выбрать файлы…").on_hover_text("Один или несколько: Ctrl — по одному, Shift — подряд").clicked();
+                ui.label(format!("Отмечено глав: {} из {}", ask.items.iter().filter(|i| i.1).count(), ask.items.len()));
+                for (label, on) in [("Все", true), ("Ни одной", false)] {
+                    if ui.button(label).clicked() {
+                        ask.items.iter_mut().for_each(|i| i.1 = on);
+                    }
+                }
+                ui.weak("Shift — подряд");
             });
-            if !ask.folder {
-                ui.indent("picked", |ui| {
-                    egui::ScrollArea::vertical().max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
-                        for path in &ask.picked {
-                            ui.add(egui::Label::new(stem(path)).truncate());
-                        }
-                    });
-                });
+            ui.add_space(4.0);
+            let shift = ui.input(|i| i.modifiers.shift);
+            let height = (ctx.screen_rect().height() - 330.0).clamp(120.0, 480.0);
+            let mut touched = None;
+            egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+                for (i, (item, on)) in ask.items.iter_mut().enumerate() {
+                    let label = if done[i] { format!("{} · записана", item.name) } else { item.name.clone() };
+                    let first = ask.show && *on;
+                    let row = ui.checkbox(on, label);
+                    if first {
+                        ask.show = false;
+                        ask.last = i;
+                        row.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if row.changed() {
+                        touched = Some((i, *on));
+                    }
+                }
+            });
+            if let Some((i, on)) = touched {
+                if shift {
+                    ask.items[i.min(ask.last)..=i.max(ask.last)].iter_mut().for_each(|item| item.1 = on);
+                }
+                ask.last = i;
             }
-            ui.radio_value(&mut ask.folder, true, format!("Все главы папки: {}", ask.chapters.len()));
             ui.add_space(6.0);
             ui.label(format!("Куда: {}", folder.display()));
             browse = ui.button("Другая папка…").clicked();
             ui.add_space(6.0);
-            let mut files = if ask.folder { ask.chapters.clone() } else { ask.picked.clone() };
-            let count = files.len();
-            let missing: Vec<PathBuf> = files.iter().filter(|f| !record::target(&folder, f).exists()).cloned().collect();
-            if missing.len() < count {
-                ui.checkbox(&mut ask.again, format!("Записать заново уже готовые: {}", count - missing.len()));
-                if !ask.again {
-                    files = missing;
-                }
+            let ready = ask.items.iter().zip(&done).filter(|(item, done)| item.1 && **done).count();
+            if ready > 0 {
+                ui.checkbox(&mut ask.again, format!("Записать заново уже готовые: {ready}"));
             }
+            let chosen = |(item, done): &(&(record::Item, bool), &bool)| item.1 && (ask.again || !**done);
+            let count = ask.items.iter().zip(&done).filter(chosen).count();
             let quality = if self.settings.fast { "быстрое" } else { "полное" };
             ui.label(format!("Качество: {quality}. Компьютер не уснёт, пока идёт запись."));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let label = if files.is_empty() { "Всё уже записано".into() } else { format!("Записать: {}", files.len()) };
-                if ui.add_enabled(!files.is_empty(), egui::Button::new(label)).clicked() {
-                    start = Some(files);
+                let label = match count {
+                    0 if ready > 0 => "Всё уже записано".into(),
+                    0 => "Отметьте главы".into(),
+                    _ => format!("Записать: {count}"),
+                };
+                if ui.add_enabled(count > 0, egui::Button::new(label)).clicked() {
+                    start = Some(ask.items.iter().zip(&done).filter(chosen).map(|(item, _)| item.0.clone()).collect::<Vec<_>>());
                 }
                 close = ui.button("Отмена").clicked();
             });
         });
-        if pick {
-            let near = ask.picked.first().unwrap_or(&book.path).parent().unwrap_or(&self.root);
-            let dialog = rfd::FileDialog::new().set_title("Главы для записи").set_directory(near);
-            if let Some(mut files) = dialog.add_filter("Подготовленный текст", &["txt"]).pick_files() {
-                record::sort(&mut files);
-                (ask.picked, ask.folder) = (files, false);
-            }
-        } else if browse {
+        if browse {
             if let Some(path) = rfd::FileDialog::new().set_title("Папка для записей").set_directory(self.records()).pick_folder() {
                 self.settings.records = Some(settings::store(&self.root, &path));
             }
-        } else if let Some(files) = start {
+        } else if let Some(items) = start {
             self.ask = None;
             match self.setup() {
                 Some(setup) => {
                     (self.phrase, self.moved, self.recorded) = (None, false, Some(folder.clone()));
                     self.note.clear();
-                    self.reader.record(setup, files, folder);
+                    self.reader.record(setup, items, folder);
                 }
                 None => self.error = Some("Не выбран голос: положите образец в папку voices или выберите файл.".into()),
             }
@@ -781,6 +859,7 @@ impl eframe::App for App {
             self.maximized = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
+        self.prepared();
         self.follow();
         self.keys(ctx);
         let recording = self.reader.recording().active;
@@ -807,7 +886,6 @@ impl eframe::App for App {
             }
         }
         self.record_windows(ctx);
-        self.prepare_window(ctx);
         // Пробел не должен нажимать кнопку, по которой щёлкнули мышью.
         ctx.memory_mut(|m| {
             if let Some(id) = m.focused() {

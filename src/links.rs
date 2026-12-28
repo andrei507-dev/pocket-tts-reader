@@ -47,12 +47,16 @@ pub struct Links {
     shown: Vec<Word>,
     /// Для каждого слова голоса — слова книги [от, до).
     to: Vec<(usize, usize)>,
+    same: usize,
 }
 
 impl Links {
-    /// None — тексты не похожи: это не исходный текст этой главы.
+    /// None — в одном из текстов нет слов.
     pub fn new(spoken: &[String], shown: &[String]) -> Option<Self> {
         let (spoken, shown) = (words(spoken), words(shown));
+        if spoken.is_empty() || shown.is_empty() {
+            return None;
+        }
         let mut to = Vec::with_capacity(spoken.len());
         let (mut i, mut k, mut same) = (0, 0, 0);
         while i < spoken.len() {
@@ -79,7 +83,12 @@ impl Links {
             }
             (i, k) = (i + di, k + dk);
         }
-        (same > 0 && same * 3 >= spoken.len()).then_some(Self { spoken, shown, to })
+        Some(Self { spoken, shown, to, same })
+    }
+
+    /// Похоже ли, что это один и тот же текст до и после подготовки.
+    pub fn alike(&self) -> bool {
+        self.same > 0 && self.same * 3 >= self.spoken.len()
     }
 
     /// Буквы книги, которые звучат в буквах голоса [from, to).

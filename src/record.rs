@@ -59,9 +59,20 @@ impl Shared {
     }
 }
 
-/// Главы идут в запись по порядку имён, как бы их ни выбрали.
-pub fn sort(files: &mut [PathBuf]) {
-    files.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+/// Глава для записи.
+#[derive(Clone)]
+pub struct Item {
+    /// Имя будущего файла без расширения.
+    pub name: String,
+    pub source: Source,
+}
+
+#[derive(Clone)]
+pub enum Source {
+    /// Отдельный файл с готовой главой.
+    File(PathBuf),
+    /// Текст главы для голоса.
+    Text(String),
 }
 
 /// Все .txt папки по порядку имён.
@@ -73,31 +84,30 @@ pub fn chapters(folder: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")))
         .collect();
-    sort(&mut found);
+    found.sort_by_key(|p| p.to_string_lossy().to_lowercase());
     found
 }
 
 /// Файл записи: имя главы с расширением mp3.
-pub fn target(folder: &Path, chapter: &Path) -> PathBuf {
-    let mut name = chapter.file_stem().unwrap_or_default().to_owned();
-    name.push(".mp3");
-    folder.join(name)
+pub fn target(folder: &Path, name: &str) -> PathBuf {
+    folder.join(format!("{name}.mp3"))
 }
 
 /// Ошибка одной главы не прерывает остальные: книга может писаться всю ночь.
-pub(crate) fn run(shared: &Shared, engine: &Engine, voice: &Voice, rules: &SpeechRules, files: &[PathBuf], folder: &Path, stop: &AtomicBool) -> Result<Report> {
+pub(crate) fn run(shared: &Shared, engine: &Engine, voice: &Voice, rules: &SpeechRules, items: Vec<Item>, folder: &Path, stop: &AtomicBool) -> Result<Report> {
     let _awake = Awake::new();
     std::fs::create_dir_all(folder).with_context(|| format!("Не создаётся папка {}", folder.display()))?;
     let mut report = Report::default();
-    let name = |path: &Path| path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let count = items.len();
     let mut books = Vec::new();
-    for (index, path) in files.iter().enumerate() {
-        match Book::open(path) {
-            Ok(book) => {
-                let source = book.text_from((0, 0)).0;
-                books.push((index, path, text::letters(&source), source));
-            }
-            Err(error) => report.problems.push(format!("{}: {error:#}", name(path))),
+    for (index, Item { name, source }) in items.into_iter().enumerate() {
+        let source = match source {
+            Source::Text(text) => Ok(text),
+            Source::File(path) => Book::open(&path).map(|b| b.text_from((0, 0)).0),
+        };
+        match source {
+            Ok(source) => books.push((index, name, text::letters(&source), source)),
+            Err(error) => report.problems.push(format!("{name}: {error:#}")),
         }
     }
     {
@@ -106,17 +116,17 @@ pub(crate) fn run(shared: &Shared, engine: &Engine, voice: &Voice, rules: &Speec
         progress.started = Some(Instant::now());
     }
     let mut before = 0;
-    for (index, path, letters, source) in books {
+    for (index, name, letters, source) in books {
         {
             let mut progress = shared.lock();
-            progress.chapter = name(path);
-            progress.number = (index + 1, files.len());
+            progress.chapter = name.clone();
+            progress.number = (index + 1, count);
         }
         let write = || -> Result<bool> {
             if letters == 0 {
                 bail!("в файле нет текста");
             }
-            let mut mp3 = Mp3::create(&target(folder, path))?;
+            let mut mp3 = Mp3::create(&target(folder, &name))?;
             let whole = render(engine, voice, rules, &source, 0, stop, |samples, (_, end), _| {
                 mp3.write(&samples)?;
                 shared.lock().letters = before + end;
@@ -130,7 +140,7 @@ pub(crate) fn run(shared: &Shared, engine: &Engine, voice: &Voice, rules: &Speec
         match write() {
             Ok(true) => report.written += 1,
             Ok(false) => {}
-            Err(error) => report.problems.push(format!("{}: {error:#}", name(path))),
+            Err(error) => report.problems.push(format!("{name}: {error:#}")),
         }
         if stop.load(Ordering::Relaxed) {
             report.stopped = true;

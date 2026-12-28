@@ -3,6 +3,7 @@
 /voices
 /runtime
 /output
+/cache
 /input
 /*.exe
 /*.log
