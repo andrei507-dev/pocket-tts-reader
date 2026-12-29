@@ -4,6 +4,7 @@ use crate::{
     chapters::{self, Job},
     copies,
     engine::Precision,
+    help::{self, Tab},
     link::{self, Letter, Letters},
     reader::{Event, Reader, Setup, Status},
     record,
@@ -18,7 +19,7 @@ use std::{
 };
 
 const TITLE: &str = "Pocket-TTS Reader";
-// Цвета текста, как в Pocket-TTS Offline v.4.
+// Цвета текста книги.
 const PAPER: Color32 = Color32::from_rgb(0x23, 0x23, 0x2d);
 const INK: Color32 = Color32::from_rgb(0xff, 0xff, 0x7f);
 const PHRASE: Color32 = Color32::from_rgb(0x2c, 0x48, 0x76);
@@ -44,6 +45,7 @@ pub struct App {
     note: String,
     error: Option<String>,
     ask: Option<Ask>,
+    help: Option<Tab>,
     /// Папка последней записи — для кнопки «Открыть папку».
     recorded: Option<PathBuf>,
     done: Option<String>,
@@ -172,6 +174,7 @@ impl App {
             note: String::new(),
             error: warning,
             ask: None,
+            help: None,
             recorded: None,
             done: None,
             closing: false,
@@ -425,13 +428,16 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
-        if self.error.is_some() || self.ask.is_some() || self.done.is_some() || self.closing {
+        if self.error.is_some() || self.ask.is_some() || self.help.is_some() || self.done.is_some() || self.closing {
             return;
         }
         let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
         // Сначала сочетания: F5 без Shift сработала бы и на Shift+F5.
         if pressed(Modifiers::SHIFT, Key::F5) || pressed(Modifiers::NONE, Key::Escape) {
             self.stop();
+        }
+        if pressed(Modifiers::NONE, Key::F1) {
+            self.help = Some(Tab::Help);
         }
         if pressed(Modifiers::NONE, Key::F5) {
             self.play();
@@ -530,6 +536,10 @@ impl App {
                 .on_hover_text("Для слабого компьютера и работы от батареи: примерно вдвое быстрее, звук чуть хуже.");
             if before != self.settings.fast {
                 self.setup_changed();
+            }
+            ui.separator();
+            if ui.button("Справка").on_hover_text("Клавиши, папки, словари и «О программе» · F1").clicked() {
+                self.help = Some(Tab::Help);
             }
         });
     }
@@ -694,7 +704,7 @@ impl App {
             let earlier = base.join(format!("{name} — для озвучки"));
             return if earlier.is_dir() { earlier } else { base.join(name) };
         }
-        // Книга одним файлом лежит прямо в output версии v.4: своя папка ей не нужна.
+        // Книга лежит прямо в папке output: своя папка ей не нужна.
         match book.path.parent().and_then(|p| p.file_name()) {
             Some(name) if name != "output" => base.join(name),
             _ => base,
@@ -925,6 +935,9 @@ impl eframe::App for App {
             if modal.inner || modal.should_close() {
                 self.error = None;
             }
+        }
+        if self.error.is_none() && self.help.as_mut().is_some_and(|tab| help::show(ctx, tab)) {
+            self.help = None;
         }
         self.record_windows(ctx);
         // Пробел не должен нажимать кнопку, по которой щёлкнули мышью.

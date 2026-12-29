@@ -1,4 +1,4 @@
-//! Сверка ударений с эталоном v.4: `stress_check <ref.json> <silero_ru.json>`.
+//! Сверка ударений с эталоном прежней программы: `stress_check <ref.json> <silero_ru.json>`.
 use std::{collections::HashMap, path::Path, time::Instant};
 
 use pocket_tts_reader::silero::{Marked, Silero};

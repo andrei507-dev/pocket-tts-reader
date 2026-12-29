@@ -1,7 +1,12 @@
 [package]
 name = "pocket-tts-reader"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
+authors = ["andrei507-dev"]
+description = "Читалка книг вслух на русском: процессор, без интернета"
+license = "CC-BY-NC-SA-4.0"
+repository = "https://github.com/andrei507-dev/pocket-tts-reader"
+publish = false
 
 [[bin]]
 name = "Pocket-TTS-Reader"

@@ -1,4 +1,4 @@
-//! Сверка подготовки с эталоном v.4: `prep_check <эталон.json>… [--all]`.
+//! Сверка подготовки с эталоном прежней программы: `prep_check <эталон.json>… [--all]`.
 use std::{path::Path, sync::Mutex, time::Instant};
 
 use pocket_tts_reader::prep::{Prep, marks, numbers::Numbers, tidy};

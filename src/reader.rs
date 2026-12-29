@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// «Живее»: температура голоса из Pocket-TTS Offline v.4.
+/// «Живее»: температура голоса из прежней программы на Python.
 const TEMPERATURE: f32 = 0.70;
 /// Насколько синтез опережает чтение.
 const LEAD: f32 = 20.0;

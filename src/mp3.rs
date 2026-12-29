@@ -1,4 +1,4 @@
-//! Файл MP3 с теми же настройками, что в Pocket-TTS Offline v.4: моно 24 кГц, VBR 3,5.
+//! Файл MP3 с теми же настройками, что в прежней программе на Python: моно 24 кГц, VBR 3,5.
 use crate::audio::RATE;
 use anyhow::{Context, Result, anyhow};
 use mp3lame_encoder::{Builder, Encoder, FlushNoGap, MonoPcm, VbrMode, ffi, max_required_buffer_size};

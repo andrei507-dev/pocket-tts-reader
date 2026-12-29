@@ -11,5 +11,4 @@
 /settings.json
 # Модель ударений, 47 МБ
 /data/stress/silero_stress.safetensors
-# Личная переписка о разрешениях
 /разрешения/

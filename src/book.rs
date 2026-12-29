@@ -95,7 +95,7 @@ impl Book {
         }
         let source = decode(&data);
         let book = Self { titles: outline::titles(&source, &[], &[]), ..Self::new(path, &source) };
-        // Исходного текста может не быть: главы из v.4 и подготовленные раньше.
+        // Исходного текста может не быть: главы, подготовленные раньше.
         let original = path.parent().zip(path.file_name()).map(|(folder, name)| folder.join(ORIGINALS).join(name));
         Ok(match original.and_then(|p| std::fs::read(p).ok()) {
             Some(data) => book.showing(&decode(&data)),

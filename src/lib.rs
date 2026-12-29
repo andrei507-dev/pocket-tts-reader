@@ -6,6 +6,7 @@ pub mod chapters;
 pub mod copies;
 pub mod engine;
 pub mod fb2;
+mod help;
 pub mod link;
 pub mod links;
 pub mod outline;
