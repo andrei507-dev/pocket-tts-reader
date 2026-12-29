@@ -32,8 +32,15 @@ pub fn find(source: &str, titles: &[(String, String)]) -> Vec<(usize, String)> {
     for line in source.split_inclusive('\n') {
         let clean = text::plain(line).trim().to_owned();
         let number = numbered.next_if(|n| n.0 < at + line.len()).map(|n| format!("Глава {}", n.2));
-        // Ненайденный заголовок пропускаем: следующий ищется дальше по тексту.
-        let marked = if clean.is_empty() { None } else { titles.iter().take(3).position(|t| t.0 == key(line)) };
+        // Ненайденный заголовок пропускаем: следующий ищется дальше по тексту. Номера не в счёт:
+        // в готовом тексте вместо «5» стоит «Глава пятая».
+        let mut words = 0;
+        let near = titles.iter().take_while(|t| {
+            words += usize::from(t.1.contains(char::is_alphabetic));
+            words <= 3
+        });
+        let own = key(line);
+        let marked = if clean.is_empty() { None } else { near.take(300).position(|t| t.0 == own) };
         let marked = marked.map(|n| {
             let name = titles[n].1.to_owned();
             titles = &titles[n + 1..];
@@ -48,11 +55,70 @@ pub fn find(source: &str, titles: &[(String, String)]) -> Vec<(usize, String)> {
         }
         at += line.len();
     }
+    let mut found = without_lists(source, found);
     match found.first_mut() {
         Some(first) if source[..first.0].trim().is_empty() => first.0 = 0,
         _ => found.insert(0, (0, "Начало книги".into())),
     }
     found
+}
+
+/// Знаков в главе без её заголовка.
+fn body(source: &str, found: &[(usize, String)], i: usize) -> usize {
+    let end = found.get(i + 1).map_or(source.len(), |f| f.0);
+    let part = source[found[i].0..end].trim();
+    part.split_once('\n').map_or(0, |(_, rest)| rest.trim().chars().count())
+}
+
+/// Сноски и строки оглавления — не главы, а «Часть первая» перед «Главой 1» — начало той же главы.
+fn without_lists(source: &str, found: Vec<(usize, String)>) -> Vec<(usize, String)> {
+    let sizes: Vec<usize> = (0..found.len()).map(|i| body(source, &found, i)).collect();
+    let run = |from: usize, fits: &dyn Fn(usize) -> bool| (from..found.len()).take_while(|&i| fits(i)).count();
+    let number = |i: usize| !found[i].1.contains(char::is_alphabetic);
+    let keys: Vec<String> = found.iter().map(|f| key(&f.1)).collect();
+    let mut kept: Vec<(usize, String)> = Vec::new();
+    let mut i = 0;
+    while i < found.len() {
+        // Новый счёт с единицы — уже другой список.
+        let notes = run(i, &|j| number(j) && (j == i || keys[j] != "1"));
+        if notes >= 4 {
+            let mut inside = sizes[i..i + notes].to_vec();
+            inside.sort_unstable();
+            if inside[notes / 2] < 400 {
+                if i + notes == found.len() && i > 0 && sizes[i - 1] > 0 {
+                    kept.push((found[i].0, "Примечания".into()));
+                }
+                i += notes;
+                continue;
+            }
+            kept.extend_from_slice(&found[i..i + notes]);
+            i += notes;
+            continue;
+        }
+        let small = run(i, &|i| sizes[i] < 150);
+        let again = |j: usize| keys.iter().enumerate().any(|(k, own)| !(i..i + small).contains(&k) && *own == keys[j]);
+        if small >= 4 && (i..i + small).filter(|&j| again(j)).count() * 2 >= small {
+            kept.push((found[i].0, "Содержание".into()));
+            // «Часть первая» сразу после оглавления — уже начало книги.
+            i += (1..=small).rev().find(|n| again(i + n - 1)).unwrap_or(small);
+            // Последняя строка оглавления — вместе с тем, что стоит перед первой главой.
+            if i < found.len() && sizes[i] < 400 && keys[i + 1..].contains(&keys[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        let empty = run(i, &|i| sizes[i] == 0);
+        if (1..4).contains(&empty) && i + empty < found.len() {
+            let mut names: Vec<&str> = found[i..=i + empty].iter().map(|f| f.1.trim_end_matches(['.', ' '])).collect();
+            names.dedup_by_key(|n| key(n));
+            kept.push((found[i].0, names.join(". ")));
+            i += empty + 1;
+            continue;
+        }
+        kept.push(found[i].clone());
+        i += 1;
+    }
+    kept
 }
 
 rx!(FORBIDDEN, r#"[<>:"/\\|?*\x00-\x1f]"#);
@@ -203,6 +269,22 @@ mod tests {
         let titles = ["Глава первая", "Нет такой", "Перелет", "Примечания"].map(|t| (t.to_owned(), t.to_uppercase()));
         let names: Vec<String> = find(text, &titles).into_iter().map(|f| f.1).collect();
         assert_eq!(names, ["Начало книги", "Глава первая", "ПЕРЕЛЕТ", "ПРИМЕЧАНИЯ"]);
+    }
+
+    #[test]
+    fn contents_notes_and_parts_are_not_chapters() {
+        let body = "Текст главы. ".repeat(40);
+        let list = "Глава первая\n\nГлава вторая\n\nГлава третья\n\nГлава четвёртая\n\n";
+        let text = format!("{list}Часть первая\n\n{}", list.replace("\n\n", &format!("\n\n{body}\n\n")));
+        let names = |text: &str, titles: &[&str]| -> Vec<String> {
+            let titles: Vec<(String, String)> = titles.iter().map(|t| (t.to_string(), t.to_string())).collect();
+            find(text, &titles).into_iter().map(|f| f.1).collect()
+        };
+        assert_eq!(names(&text, &[]), ["Содержание", "Часть первая. Глава первая", "Глава вторая", "Глава третья", "Глава четвёртая"]);
+        let text = format!("Глава первая\n\n{body}\n\n1\n\nРаз.\n\n2\n\nДва.\n\n3\n\nТри.\n\n4\n\nЧетыре.");
+        assert_eq!(names(&text, &["1", "2", "3", "4"]), ["Глава первая", "Примечания"]);
+        let text = format!("Книга.\n\n1\n2\n3\n4\n\n1\n\n{body}\n\n2\n\n{body}\n\n3\n\n{body}\n\n4\n\n{body}");
+        assert_eq!(names(&text, &["1", "2", "3", "4", "1", "2", "3", "4"]), ["Начало книги", "Глава 1", "Глава 2", "Глава 3", "Глава 4"]);
     }
 
     #[test]

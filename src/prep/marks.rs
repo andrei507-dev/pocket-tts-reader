@@ -49,7 +49,10 @@ fn chapter_ordinal(n: usize) -> String {
     words.join(" ")
 }
 
-/// Абзацы-номера, которые идут подряд: 1, 2, 3… Их должно быть не меньше трёх.
+/// Короче этого — не глава, а сноска или пункт списка.
+const SHORTEST: usize = 400;
+
+/// Абзацы-номера, которые идут подряд: 1, 2, 3… Их должно быть не меньше трёх, и между ними — текст главы.
 pub fn numbered_chapters(text: &str) -> Vec<(usize, usize, usize)> {
     let (mut found, mut expected) = (Vec::new(), 1);
     for m in NUMBER_LINE.captures_iter(text).map_while(Result::ok) {
@@ -60,7 +63,20 @@ pub fn numbered_chapters(text: &str) -> Vec<(usize, usize, usize)> {
             expected = n + 1;
         }
     }
-    if found.len() >= 3 { found } else { Vec::new() }
+    // Каждый счёт с единицы — отдельно: после глав могут идти пронумерованные сноски.
+    let mut kept = Vec::new();
+    let mut rest = &found[..];
+    while !rest.is_empty() {
+        let (run, next) = rest.split_at(rest.iter().skip(1).position(|f| f.2 == 1).map_or(rest.len(), |n| n + 1));
+        let ends = run.iter().skip(1).map(|f| f.0).chain([next.first().map_or(text.len(), |f| f.0)]);
+        let mut sizes: Vec<usize> = run.iter().zip(ends).map(|(f, end)| text[f.1..end].chars().count()).collect();
+        sizes.sort_unstable();
+        if run.len() < 3 || sizes[(sizes.len() - 1) / 2] >= SHORTEST {
+            kept.extend_from_slice(run);
+        }
+        rest = next;
+    }
+    if kept.len() >= 3 { kept } else { Vec::new() }
 }
 
 /// «1» отдельным абзацем → «Глава первая».

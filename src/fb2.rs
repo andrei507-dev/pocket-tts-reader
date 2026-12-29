@@ -13,6 +13,8 @@ pub struct Fb2 {
     pub text: String,
     /// Заголовки глав и сносок по порядку, как они стоят в тексте.
     pub titles: Vec<String>,
+    /// Подзаголовки: заменяют главы, если других заголовков нет.
+    pub subtitles: Vec<String>,
 }
 
 pub fn is_fb2(path: &Path) -> bool {
@@ -51,6 +53,17 @@ fn decode(data: &[u8]) -> String {
 
 rx!(ENTITY, r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)([A-Za-z][A-Za-z0-9]*;)?");
 
+rx!(INLINE, r"</?(?:strong|emphasis|style|strikethrough|sub|sup|code)(?:\s[^<>]*)?/?>");
+rx!(STRAY, r"<(?!/?(?:body|section|title|p|subtitle|empty-line|v|poem|stanza|epigraph|cite|text-author|date|annotation|a|image|table|tr|td|th)(?:\s[^<>]*)?/?>|!--)");
+
+/// Книга с испорченной разметкой: картинки и начертание не нужны, а лишние «<» — это просто текст: «<...>».
+fn rebuilt(text: &str) -> Option<String> {
+    let start = text.find("<body")?;
+    let end = text.rfind("</body>")? + "</body>".len();
+    let body = sub(&INLINE, text.get(start..end)?, |_| String::new());
+    Some(format!("{}{}</FictionBook>", &text[..start], sub(&STRAY, &body, |_| "&lt;".into())))
+}
+
 /// Частые ошибки книг из интернета: «&» без «amp;» и имена HTML вроде «&nbsp;».
 fn repaired(text: &str) -> String {
     sub(&ENTITY, text, |m| {
@@ -72,6 +85,7 @@ struct Writer {
     notes: HashSet<String>,
     lines: Vec<String>,
     titles: Vec<String>,
+    subtitles: Vec<String>,
 }
 
 fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
@@ -132,7 +146,11 @@ impl Writer {
     fn block(&mut self, node: Node) {
         match node.tag_name().name() {
             _ if !node.is_element() => {}
-            "p" | "subtitle" | "text-author" | "v" | "date" => self.paragraph(node),
+            "subtitle" => {
+                self.subtitles.extend(Some(self.words(node)).filter(|t| t.contains(char::is_alphanumeric)));
+                self.paragraph(node);
+            }
+            "p" | "text-author" | "v" | "date" => self.paragraph(node),
             "empty-line" => self.blank(),
             "title" => {
                 self.blank();
@@ -178,14 +196,20 @@ impl Writer {
 
 fn convert(source: &str) -> Result<Fb2> {
     let options = || ParsingOptions { allow_dtd: true, ..Default::default() };
-    let fixed;
+    let (fixed, plain);
     let document = match Document::parse_with_options(source, options()) {
         Ok(d) => d,
         Err(error) => {
             fixed = repaired(source);
             match Document::parse_with_options(&fixed, options()) {
                 Ok(d) => d,
-                Err(_) => bail!("Файл FB2 повреждён: {error}"),
+                Err(_) => {
+                    plain = rebuilt(&fixed).unwrap_or_default();
+                    match Document::parse_with_options(&plain, options()) {
+                        Ok(d) => d,
+                        Err(_) => bail!("Файл FB2 повреждён: {error}"),
+                    }
+                }
             }
         }
     };
@@ -193,9 +217,18 @@ fn convert(source: &str) -> Result<Fb2> {
     if bodies.is_empty() {
         bail!("В файле нет текста книги.");
     }
-    let (extra, main): (Vec<Node>, Vec<Node>) = bodies.iter().partition(|b| matches!(attribute(**b, "name"), Some("notes" | "comments")));
+    // Сноски узнаём по имени раздела, а без имени — по ссылкам на него из текста.
+    let links: HashSet<&str> = bodies[0].descendants().filter(|n| named(*n, &["a"])).filter_map(|a| attribute(a, "href")?.strip_prefix('#')).collect();
+    let is_notes = |b: Node| match attribute(b, "name").map(str::to_lowercase) {
+        Some(name) if ["note", "comment", "примеч", "сноск"].iter().any(|n| name.contains(n)) => true,
+        _ => {
+            let ids: Vec<&str> = b.children().filter(|c| named(*c, &["section"])).filter_map(|s| attribute(s, "id")).collect();
+            b != bodies[0] && !ids.is_empty() && ids.iter().filter(|id| links.contains(**id)).count() * 2 > ids.len()
+        }
+    };
+    let (extra, main): (Vec<Node>, Vec<Node>) = bodies.iter().partition(|b| is_notes(**b));
     let notes = extra.iter().flat_map(|b| b.descendants()).filter_map(|e| attribute(e, "id").map(str::to_owned)).collect();
-    let mut w = Writer { notes, lines: Vec::new(), titles: Vec::new() };
+    let mut w = Writer { notes, lines: Vec::new(), titles: Vec::new(), subtitles: Vec::new() };
     for body in if main.is_empty() { &bodies[..1] } else { &main } {
         body.children().for_each(|c| w.block(c));
         w.blank();
@@ -217,7 +250,7 @@ fn convert(source: &str) -> Result<Fb2> {
     if w.lines.is_empty() {
         bail!("В файле нет текста книги.");
     }
-    Ok(Fb2 { text: w.lines.join("\n") + "\n", titles: w.titles })
+    Ok(Fb2 { text: w.lines.join("\n") + "\n", titles: w.titles, subtitles: w.subtitles })
 }
 
 #[cfg(test)]
@@ -234,6 +267,13 @@ mod tests {
         let book = convert(BOOK).unwrap();
         assert_eq!(book.text, "    Глава 1\n\n    Том & Джерри.\n\n    * * *\n\n    Конец.\n\n    Примечания\n\n    1. Мышь.\n");
         assert_eq!(book.titles, ["Глава 1", "Примечания"]);
+    }
+
+    #[test]
+    fn damaged_markup_and_unnamed_notes() {
+        let book = convert(r##"<FictionBook xmlns:l="x"><body><section><title><p>Один</p></title><p><strong>Он <ИЗ МЫСЛЕЙ> <...></p></strong><p>Уж<? вот<a l:href="#n1">1</a>.</p></section></body><body><section id="n1"><title><p>1</p></title><p>Мышь.</p></section></body><binary id="a">мусор</b"##).unwrap();
+        assert_eq!(book.text, "    Один\n\n    Он <ИЗ МЫСЛЕЙ> <...>\n    Уж<? вот.\n\n    Примечания\n\n    1. Мышь.\n");
+        assert_eq!(book.titles, ["Один", "Примечания"]);
     }
 
     #[test]

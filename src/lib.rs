@@ -8,6 +8,7 @@ pub mod engine;
 pub mod fb2;
 pub mod link;
 pub mod links;
+pub mod outline;
 pub mod mp3;
 pub mod plan;
 pub mod prep;

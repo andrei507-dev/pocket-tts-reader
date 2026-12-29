@@ -1,5 +1,5 @@
 //! Книга в окне: чистый текст строк, место указателя и связь фраз с текстом.
-use crate::{chapters::Ready, fb2, links::Links, plan, text};
+use crate::{chapters::Ready, fb2, links::Links, outline, plan, text};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
@@ -34,7 +34,7 @@ pub struct Book {
     raw: Vec<String>,
     /// Они же без ударений и их связь с экраном, когда на экране исходный текст.
     voice: Option<(Lines, Links)>,
-    /// Заголовки глав, размеченные в FB2.
+    /// Заголовки глав по порядку, как они написаны в книге.
     pub titles: Vec<String>,
     /// Главы книги, открытой целиком. Пусто — это одна готовая глава или книга ещё не подготовлена.
     pub chapters: Vec<Chapter>,
@@ -87,13 +87,14 @@ impl Book {
     pub fn open(path: &Path) -> Result<Self> {
         if fb2::is_fb2(path) {
             let book = fb2::read(path)?;
-            return Ok(Self { titles: book.titles, ..Self::new(path, &book.text) });
+            return Ok(Self { titles: outline::titles(&book.text, &book.titles, &book.subtitles), ..Self::new(path, &book.text) });
         }
         let data = std::fs::read(path).with_context(|| format!("Не открывается {}", path.display()))?;
         if data.contains(&0) {
             bail!("Это не текстовый файл: {}", path.display());
         }
-        let book = Self::new(path, &decode(&data));
+        let source = decode(&data);
+        let book = Self { titles: outline::titles(&source, &[], &[]), ..Self::new(path, &source) };
         // Исходного текста может не быть: главы из v.4 и подготовленные раньше.
         let original = path.parent().zip(path.file_name()).map(|(folder, name)| folder.join(ORIGINALS).join(name));
         Ok(match original.and_then(|p| std::fs::read(p).ok()) {
