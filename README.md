@@ -49,6 +49,9 @@
 
 ## Чужие данные и правила
 
+- Модель голоса Shtorm-PocketTTS-RU v2 fast, автор ArtShtorm (CC BY 4.0), на основе Kyutai pocket-tts (CC BY 4.0):
+  `custom_models`, веса переведены в ONNX, часть сжата до int8. https://huggingface.co/ArtShtorm/Shtorm-PocketTTS-RU
+  Клонировать голос — только с согласия его владельца.
 - Silero Stress (MIT): `data/stress/silero_stress.safetensors`, `ngrams.txt`, словари `silero_ru.json`.
 - ruvoice_stress из RuVoice TTS (CC BY-NC-SA): правила `src/prep/accent.rs`, `rules.rs`, `data/dicts`, `data/stress/morph.bin`. Некоммерческая.
 - pymorphy3 (MIT) и словари OpenCorpora (CC BY-SA): `data/morph`.
