@@ -4,13 +4,13 @@ use std::{f64::consts::PI, path::Path};
 
 pub const RATE: u32 = 24_000;
 
-/// Образец голоса: моно 24 кГц, в конце ровно 80 мс тишины.
+/// Образец голоса: моно 24 кГц, не длиннее 16 секунд, в конце ровно 80 мс тишины.
 pub fn load_voice(path: &Path) -> Result<Vec<f32>> {
     let (samples, rate) = read_any(path)?;
     if samples.is_empty() {
         bail!("Образец голоса пустой: {}", path.display());
     }
-    Ok(end_on_pause(resample(&samples, rate, RATE)))
+    Ok(end_on_pause(shorten(resample(&samples, rate, RATE))))
 }
 
 /// Моно любого WAV, FLAC, MP3 или OGG и его частота.
@@ -106,16 +106,46 @@ fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
         .collect()
 }
 
-/// Обрезает тишину в конце, смягчает последние 20 мс и добавляет 80 мс нулей:
-/// с обрывом на речи модель продолжала бы чужую фразу.
-fn end_on_pause(mut wav: Vec<f32>) -> Vec<f32> {
+/// Громкость кадров по 20 мс, дБ, и порог, ниже которого тишина.
+fn loudness(wav: &[f32]) -> (Vec<f32>, f32) {
     let frame = RATE as usize / 50;
     let db: Vec<f32> = wav
         .chunks_exact(frame)
         .map(|c| 20.0 * ((c.iter().map(|v| v * v).sum::<f32>() / frame as f32).sqrt() + 1e-12).log10())
         .collect();
     let top = db.iter().copied().fold(f32::MIN, f32::max);
-    if let Some(last) = db.iter().rposition(|&v| v > top - 35.0) {
+    (db, top - 35.0)
+}
+
+/// Длинный образец обрезается на самой долгой паузе между 10-й и 16-й секундой: с длинным чтение
+/// медленнее, интонация беднее, а модель пропускает и сочиняет слова.
+fn shorten(mut wav: Vec<f32>) -> Vec<f32> {
+    const SECOND: usize = 50;
+    let (db, quiet) = loudness(&wav);
+    // Чуть длиннее 16 секунд — ещё не длинный.
+    if db.iter().rposition(|&v| v > quiet).is_none_or(|last| last < 16 * SECOND + SECOND / 2) {
+        return wav;
+    }
+    let part = &db[10 * SECOND..16 * SECOND];
+    let (mut best, mut run) = ((0, 0), 0);
+    for (i, &v) in part.iter().enumerate() {
+        run = if v <= quiet { run + 1 } else { 0 };
+        if run > best.0 {
+            best = (run, i + 1 - run);
+        }
+    }
+    // Пауз нет — самое тихое место.
+    let start = if best.0 >= 5 { best.1 } else { (0..part.len()).min_by(|&a, &b| part[a].total_cmp(&part[b])).unwrap_or(0) };
+    wav.truncate((10 * SECOND + start + 1) * (RATE as usize / SECOND));
+    wav
+}
+
+/// Обрезает тишину в конце, смягчает последние 20 мс и добавляет 80 мс нулей:
+/// с обрывом на речи модель продолжала бы чужую фразу.
+fn end_on_pause(mut wav: Vec<f32>) -> Vec<f32> {
+    let frame = RATE as usize / 50;
+    let (db, quiet) = loudness(&wav);
+    if let Some(last) = db.iter().rposition(|&v| v > quiet) {
         wav.truncate((last + 1) * frame);
         let start = wav.len() - frame;
         for (i, v) in wav[start..].iter_mut().enumerate() {
@@ -138,4 +168,38 @@ pub fn write_wav(path: &Path, samples: &[f32]) -> Result<()> {
         wav.write_sample((v.clamp(-1.0, 1.0) * 32767.0).round() as i16)?;
     }
     Ok(wav.finalize()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// «Речь» из тона с тишиной в указанных местах, в секундах.
+    fn speech(seconds: f32, pauses: &[(f32, f32)]) -> Vec<f32> {
+        (0..(seconds * RATE as f32) as usize)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                if pauses.iter().any(|&(a, b)| t >= a && t < b) { 0.0 } else { (t * 900.0).sin() * 0.3 }
+            })
+            .collect()
+    }
+
+    fn seconds(wav: &[f32]) -> f32 {
+        wav.len() as f32 / RATE as f32
+    }
+
+    #[test]
+    fn long_voice_is_cut_on_the_longest_pause() {
+        let long = speech(33.0, &[(5.0, 6.0), (11.0, 11.2), (13.0, 13.5), (15.0, 15.2), (20.0, 21.0)]);
+        assert!((seconds(&shorten(long)) - 13.0).abs() < 0.05);
+        let solid = seconds(&shorten(speech(40.0, &[])));
+        assert!((10.0..=16.1).contains(&solid), "{solid}");
+    }
+
+    #[test]
+    fn usual_voice_is_left_alone() {
+        for wav in [speech(11.4, &[(10.5, 10.8)]), speech(16.2, &[(12.0, 12.5)]), speech(19.0, &[(16.2, 19.0)]), Vec::new()] {
+            assert!(shorten(wav.clone()) == wav);
+        }
+    }
 }
