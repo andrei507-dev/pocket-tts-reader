@@ -16,6 +16,7 @@
 | num2words, © Savoir-faire Linux | таблицы числительных, `src/prep/spell.rs` | LGPL 2.1, `LGPL-2.1.txt` |
 | LAME | запись MP3, встроен через `mp3lame-encoder` | LGPL, `LGPL-2.1.txt` |
 | ONNX Runtime, © Microsoft | `runtime` | MIT, `../runtime/ONNX-Runtime-LICENSE.txt` |
+| Microsoft Visual C++ Runtime, © Microsoft | `msvcp140*.dll`, `vcruntime140*.dll` в архиве программы, без изменений | условия Microsoft для распространяемых файлов Visual Studio |
 | Fluent UI System Icons, © Microsoft | основа значка, `assets` | MIT |
 
 Библиотеки Rust перечислены в `../Cargo.toml` и `../Cargo.lock`, у каждой своя свободная лицензия.
