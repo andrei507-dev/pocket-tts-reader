@@ -6,6 +6,7 @@ use crate::{
     engine::Precision,
     help::{self, Tab},
     link::{self, Letter, Letters},
+    maker::{self, Act, Maker},
     reader::{Event, Reader, Setup, Status},
     record,
     settings::{self, Settings},
@@ -46,6 +47,8 @@ pub struct App {
     error: Option<String>,
     ask: Option<Ask>,
     help: Option<Tab>,
+    /// Окошко «Создать голос».
+    maker: Option<Maker>,
     /// Папка последней записи — для кнопки «Открыть папку».
     recorded: Option<PathBuf>,
     done: Option<String>,
@@ -175,6 +178,7 @@ impl App {
             error: warning,
             ask: None,
             help: None,
+            maker: None,
             recorded: None,
             done: None,
             closing: false,
@@ -201,6 +205,8 @@ impl App {
         }
         if let Some(setup) = app.setup() {
             app.reader.warm(setup);
+        } else if app.model.is_some() {
+            app.make_voice(); // первый запуск: голосов ещё нет
         }
         app
     }
@@ -246,6 +252,7 @@ impl App {
             return;
         }
         self.ask = None;
+        self.close_maker();
         let same = self.book.as_ref().is_some_and(|b| settings::key(&self.root, &b.path) == settings::key(&self.root, &path));
         if !same && !self.open(&path, false) || !letter.read {
             return;
@@ -335,6 +342,64 @@ impl App {
         }
     }
 
+    fn make_voice(&mut self) {
+        self.stop();
+        self.maker = Some(Maker::new(self.root.join("cache").join("voice")));
+    }
+
+    fn close_maker(&mut self) {
+        if let Some(maker) = self.maker.take() {
+            self.reader.stop();
+            maker.clear();
+            if let Some(setup) = self.setup() {
+                self.reader.warm(setup);
+            }
+        }
+    }
+
+    fn try_voice(&mut self, voice: PathBuf) {
+        let Some(model) = self.model.clone() else { return };
+        let precision = if self.settings.fast { Precision::Mixed } else { Precision::Full };
+        if let Err(error) = self.reader.start(Setup { model, voice, precision }, maker::TRIAL.into(), 0) {
+            self.reader.stop();
+            self.error = Some(format!("{error:#}"));
+        }
+    }
+
+    fn maker_window(&mut self, ctx: &egui::Context) {
+        let status = self.reader.view().status;
+        let Some(maker) = &mut self.maker else { return };
+        let ready = maker.finished();
+        let act = maker.show(ctx, status);
+        if let Some(path) = ready {
+            self.try_voice(path);
+        }
+        match act {
+            Act::Nothing => {}
+            Act::Browse => {
+                self.reader.stop();
+                let dialog = rfd::FileDialog::new().set_title("Запись голоса").add_filter("Звук", &VOICES);
+                if let Some(path) = dialog.pick_file()
+                    && let Some(maker) = &mut self.maker
+                {
+                    maker.open(path);
+                }
+            }
+            Act::Play(path) => self.try_voice(path),
+            Act::Stop => self.reader.stop(),
+            Act::Save(path, name) => match maker::save(&path, &self.root.join("voices"), &name) {
+                Ok(saved) => {
+                    self.settings.voice = Some(settings::store(&self.root, &saved));
+                    self.find_voices();
+                    self.close_maker();
+                    self.note = format!("Голос «{}» сохранён и выбран", stem(&saved));
+                }
+                Err(error) => self.error = Some(format!("{error:#}")),
+            },
+            Act::Close => self.close_maker(),
+        }
+    }
+
     /// F5: читать с предложения под указателем. Во время чтения — перейти к новому указателю.
     fn play(&mut self) {
         if self.reader.recording().active || self.reader.active() && !self.moved {
@@ -356,7 +421,7 @@ impl App {
 
     fn start(&mut self, source: String, base: usize, place: Place) {
         let Some(setup) = self.setup() else {
-            self.error = Some("Не выбран голос: положите образец в папку voices или выберите файл.".into());
+            self.error = Some("Голос не выбран. В списке «Голос» вверху нажмите «Создать голос…».".into());
             return;
         };
         if text::letters(&source) == 0 {
@@ -383,7 +448,15 @@ impl App {
     }
 
     fn follow(&mut self) {
-        match self.reader.poll() {
+        let event = self.reader.poll();
+        if self.maker.is_some() {
+            // Звучит проба голоса, а не книга.
+            if let Some(Event::Failed(message)) = event {
+                self.error = Some(message);
+            }
+            return;
+        }
+        match event {
             Some(Event::Failed(message)) => {
                 self.phrase = None;
                 self.note = "Чтение прервано ошибкой".into();
@@ -428,7 +501,7 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
-        if self.error.is_some() || self.ask.is_some() || self.help.is_some() || self.done.is_some() || self.closing {
+        if self.error.is_some() || self.ask.is_some() || self.help.is_some() || self.maker.is_some() || self.done.is_some() || self.closing {
             return;
         }
         let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
@@ -508,7 +581,7 @@ impl App {
             ui.label("Голос:");
             let current = self.voice();
             let mut chosen = None;
-            let mut browse = false;
+            let (mut browse, mut create) = (false, false);
             egui::ComboBox::from_id_salt("voice")
                 .width(260.0)
                 .truncate()
@@ -519,7 +592,9 @@ impl App {
                             chosen = Some(path.clone());
                         }
                     }
-                    browse = ui.selectable_label(false, "Другой файл…").clicked();
+                    ui.separator();
+                    create = ui.selectable_label(false, "Создать голос…").on_hover_text("Программа сама вырежет хороший образец из длинной записи").clicked();
+                    browse = ui.selectable_label(false, "Готовый образец…").clicked();
                 });
             if let Some(path) = chosen.filter(|p| Some(p) != current.as_ref()) {
                 self.settings.voice = Some(settings::store(&self.root, &path));
@@ -527,6 +602,9 @@ impl App {
             }
             if browse {
                 self.choose_voice();
+            }
+            if create {
+                self.make_voice();
             }
             ui.separator();
             ui.label("Качество:");
@@ -856,7 +934,7 @@ impl App {
                     self.note.clear();
                     self.reader.record(setup, items, folder);
                 }
-                None => self.error = Some("Не выбран голос: положите образец в папку voices или выберите файл.".into()),
+                None => self.error = Some("Голос не выбран. В списке «Голос» вверху нажмите «Создать голос…».".into()),
             }
         } else if close || modal.should_close() {
             self.ask = None;
@@ -939,20 +1017,25 @@ impl eframe::App for App {
         if self.error.is_none() && self.help.as_mut().is_some_and(|tab| help::show(ctx, tab)) {
             self.help = None;
         }
+        if self.error.is_none() && self.help.is_none() {
+            self.maker_window(ctx);
+        }
         self.record_windows(ctx);
         // Пробел не должен нажимать кнопку, по которой щёлкнули мышью.
-        ctx.memory_mut(|m| {
-            if let Some(id) = m.focused() {
-                m.surrender_focus(id);
-            }
-        });
+        if self.maker.is_none() {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
         let title = self.book.as_ref().map_or(TITLE.into(), |b| {
             let folder = b.path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy()).unwrap_or_default();
             format!("{} — {folder} — {TITLE}", stem(&b.path))
         });
         ctx.send_viewport_cmd_to_title(title);
         self.save_later(ctx);
-        ctx.request_repaint_after(if self.reader.active() || recording || self.job.is_some() { Duration::from_millis(100) } else { Duration::from_secs(1) });
+        ctx.request_repaint_after(if self.reader.active() || recording || self.job.is_some() || self.maker.is_some() { Duration::from_millis(100) } else { Duration::from_secs(1) });
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {

@@ -6,18 +6,18 @@ pub const RATE: u32 = 24_000;
 
 /// Образец голоса: моно 24 кГц, не длиннее 16 секунд, в конце ровно 80 мс тишины.
 pub fn load_voice(path: &Path) -> Result<Vec<f32>> {
-    let (samples, rate) = read_any(path)?;
+    let (samples, rate) = read_any(path, 600)?;
     if samples.is_empty() {
         bail!("Образец голоса пустой: {}", path.display());
     }
     Ok(end_on_pause(shorten(resample(&samples, rate, RATE))))
 }
 
-/// Моно любого WAV, FLAC, MP3 или OGG и его частота.
-fn read_any(path: &Path) -> Result<(Vec<f32>, u32)> {
+/// Моно любого WAV, FLAC, MP3 или OGG, не больше `seconds` от начала, и его частота.
+pub fn read_any(path: &Path, seconds: usize) -> Result<(Vec<f32>, u32)> {
     use symphonia::core::{audio::SampleBuffer, errors::Error, io::MediaSourceStream, probe::Hint};
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
-        return read_wav(path);
+        return read_wav(path, seconds);
     }
     let file = std::fs::File::open(path).with_context(|| format!("Не открывается {}", path.display()))?;
     let stream = MediaSourceStream::new(Box::new(file), Default::default());
@@ -45,18 +45,22 @@ fn read_any(path: &Path) -> Result<(Vec<f32>, u32)> {
         let mut buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
         buffer.copy_interleaved_ref(decoded);
         mono.extend(buffer.samples().chunks_exact(channels).map(|c| c.iter().sum::<f32>() / channels as f32));
+        if mono.len() >= seconds * rate as usize {
+            break;
+        }
     }
     Ok((mono, rate))
 }
 
-fn read_wav(path: &Path) -> Result<(Vec<f32>, u32)> {
+fn read_wav(path: &Path, seconds: usize) -> Result<(Vec<f32>, u32)> {
     let mut wav = hound::WavReader::open(path).with_context(|| format!("Не открывается {}", path.display()))?;
     let spec = wav.spec();
+    let most = seconds * spec.sample_rate as usize * spec.channels as usize;
     let raw: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => wav.samples::<f32>().collect::<Result<_, _>>()?,
+        hound::SampleFormat::Float => wav.samples::<f32>().take(most).collect::<Result<_, _>>()?,
         hound::SampleFormat::Int => {
             let scale = 1.0 / (1i64 << (spec.bits_per_sample - 1)) as f32;
-            wav.samples::<i32>().map(|s| s.map(|v| v as f32 * scale)).collect::<Result<_, _>>()?
+            wav.samples::<i32>().take(most).map(|s| s.map(|v| v as f32 * scale)).collect::<Result<_, _>>()?
         }
     };
     let channels = spec.channels as usize;
@@ -79,7 +83,7 @@ fn bessel_i0(x: f64) -> f64 {
 }
 
 /// Смена частоты фильтром с окном Кайзера (β = 5), как scipy.signal.resample_poly.
-fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
+pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to {
         return input.to_vec();
     }
@@ -102,6 +106,45 @@ fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
             let first = center.saturating_sub(2 * half).div_ceil(up);
             let last = (center / up).min(input.len() - 1);
             (first..=last).map(|i| f64::from(input[i]) * filter[center - i * up]).sum::<f64>() as f32
+        })
+        .collect()
+}
+
+/// Высота голоса в кадре 20 мс, Гц; None — не гласная.
+pub type Pitch = Option<f32>;
+
+pub fn pitch(wav: &[f32], rate: u32) -> Vec<Pitch> {
+    const LOW: u32 = 8_000;
+    const WINDOW: usize = 320;
+    let low = resample(wav, rate, LOW);
+    let energy: Vec<f32> = low.chunks_exact(LOW as usize / 50).map(|c| c.iter().map(|v| v * v).sum()).collect();
+    let mut sorted = energy.clone();
+    sorted.sort_by(f32::total_cmp);
+    let loud = sorted.get(sorted.len() * 9 / 10).copied().unwrap_or(0.0) * 0.03;
+    energy
+        .iter()
+        .enumerate()
+        .map(|(i, &e)| {
+            // Период от 20 до 115 отсчётов: 400–70 Гц.
+            let part = low.get(i * LOW as usize / 50..).filter(|p| e > loud && p.len() >= WINDOW + 115)?;
+            let same = |lag: usize| {
+                let (a, b) = (&part[..WINDOW], &part[lag..lag + WINDOW]);
+                let (mut ab, mut bb) = (0.0, 1e-9);
+                for (x, y) in a.iter().zip(b) {
+                    ab += x * y;
+                    bb += y * y;
+                }
+                ab / bb.sqrt()
+            };
+            let own = part[..WINDOW].iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-9);
+            let found: Vec<f32> = (20..115).map(|lag| same(lag) / own).collect();
+            let top = found.iter().copied().fold(0.0, f32::max);
+            // Первый из почти лучших: иначе находится двойной период.
+            let mut at = found.iter().position(|&v| v > top * 0.93)?;
+            while at + 1 < found.len() && found[at + 1] > found[at] {
+                at += 1;
+            }
+            (top > 0.55).then(|| LOW as f32 / (at + 20) as f32)
         })
         .collect()
 }
@@ -154,6 +197,16 @@ fn end_on_pause(mut wav: Vec<f32>) -> Vec<f32> {
         wav.resize(wav.len() + RATE as usize * 8 / 100, 0.0);
     }
     wav
+}
+
+/// Образец голоса: 24 бита.
+pub fn write_voice(path: &Path, samples: &[f32], rate: u32) -> Result<()> {
+    let spec = hound::WavSpec { channels: 1, sample_rate: rate, bits_per_sample: 24, sample_format: hound::SampleFormat::Int };
+    let mut wav = hound::WavWriter::create(path, spec).with_context(|| format!("Не записывается {}", path.display()))?;
+    for v in samples {
+        wav.write_sample((v.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32)?;
+    }
+    Ok(wav.finalize()?)
 }
 
 pub fn write_wav(path: &Path, samples: &[f32]) -> Result<()> {
