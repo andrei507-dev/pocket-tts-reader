@@ -49,10 +49,17 @@ struct Job {
     stop: Arc<AtomicBool>,
 }
 
+/// Что записывать.
+pub enum Work {
+    Chapters(Vec<record::Item>),
+    /// Книги и папка программы со словарями.
+    Books(Vec<record::Task>, PathBuf),
+}
+
 enum Message {
     Warm(Setup),
     Read(Job),
-    Record { setup: Setup, items: Vec<record::Item>, folder: PathBuf, stop: Arc<AtomicBool> },
+    Record { setup: Setup, work: Work, folder: PathBuf, stop: Arc<AtomicBool> },
 }
 
 struct Chunk {
@@ -251,11 +258,17 @@ impl Reader {
     }
 
     /// Записывает главы в MP3. Чтение вслух на это время останавливается.
-    pub fn record(&mut self, setup: Setup, items: Vec<record::Item>, folder: PathBuf) {
+    pub fn record(&mut self, setup: Setup, work: Work, folder: PathBuf) {
         self.stop();
         self.record_stop = Arc::default();
-        *self.recording.lock() = record::Progress { active: true, number: (1, items.len()), ..Default::default() };
-        let _ = self.send.send(Message::Record { setup, items, folder, stop: self.record_stop.clone() });
+        *self.recording.lock() = match &work {
+            Work::Chapters(items) => record::Progress { active: true, number: (1, items.len()), ..Default::default() },
+            Work::Books(books, _) => {
+                let book = books.first().map(|b| (1, books.len(), b.name.clone()));
+                record::Progress { active: true, book, total: books.iter().map(|b| b.letters).sum(), ..Default::default() }
+            }
+        };
+        let _ = self.send.send(Message::Record { setup, work, folder, stop: self.record_stop.clone() });
     }
 
     pub fn recording(&self) -> record::Progress {
@@ -445,17 +458,53 @@ fn work(shared: &Shared, progress: &record::Shared, receive: &mpsc::Receiver<Mes
                     warm = Warm::default();
                 }
             }
-            Message::Record { setup, items, folder, stop } => {
-                let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    let (engine, voice) = warm.get(runtime, &setup)?;
-                    record::run(progress, engine, voice, &SpeechRules::load(rules), items, &folder, &stop)
-                }));
-                let result = result.unwrap_or_else(|_| {
-                    warm = Warm::default();
-                    Err(anyhow!("внутренний сбой синтеза, подробности в reader_error.log"))
-                });
-                let report = result.unwrap_or_else(|e| record::Report { problems: vec![format!("{e:#}")], ..Default::default() });
+            Message::Record { setup, work, folder, stop } => {
+                let _awake = record::Awake::new();
+                let rules = SpeechRules::load(rules);
+                let mut report = record::Report::default();
+                let step = |warm: &mut Warm, report: &mut record::Report, act: &mut dyn FnMut(&record::Tools, &mut record::Report) -> Result<()>| {
+                    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        let (engine, voice) = warm.get(runtime, &setup).inspect_err(|_| report.broken = true)?;
+                        act(&record::Tools { shared: progress, engine, voice, rules: &rules, stop: &stop }, report)
+                    }));
+                    result.unwrap_or_else(|_| {
+                        *warm = Warm::default();
+                        Err(anyhow!("внутренний сбой, подробности в reader_error.log"))
+                    })
+                };
+                match work {
+                    Work::Chapters(items) => {
+                        let mut items = Some(items);
+                        let result = step(&mut warm, &mut report, &mut |tools, report| tools.chapters(items.take().unwrap_or_default(), &folder, report));
+                        report.problems.extend(result.err().map(|e| format!("{e:#}")));
+                    }
+                    Work::Books(books, root) => {
+                        let (mut prep, count) = (None, books.len());
+                        for (i, book) in books.iter().enumerate() {
+                            let (old, letters) = {
+                                let mut progress = progress.lock();
+                                progress.book = Some((i + 1, count, book.name.clone()));
+                                (report.problems.len(), progress.letters)
+                            };
+                            let result = step(&mut warm, &mut report, &mut |tools, report| tools.book(&root, &mut prep, book, &folder, report));
+                            report.problems.extend(result.err().map(|e| format!("{e:#}")));
+                            for problem in &mut report.problems[old..] {
+                                *problem = format!("{} — {problem}", book.name);
+                            }
+                            if report.ended() {
+                                break;
+                            }
+                            // Книга не прочиталась: её длину больше не ждём.
+                            let mut progress = progress.lock();
+                            if report.problems.len() > old && progress.letters == letters {
+                                progress.total = progress.total.saturating_sub(book.letters);
+                            }
+                        }
+                    }
+                }
+                report.stopped |= stop.load(Ordering::Relaxed);
                 let mut progress = progress.lock();
+                report.pace = progress.pace();
                 progress.active = false;
                 progress.report = Some(report);
             }

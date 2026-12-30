@@ -7,7 +7,8 @@ use crate::{
     help::{self, Tab},
     link::{self, Letter, Letters},
     maker::{self, Act, Maker},
-    reader::{Event, Reader, Setup, Status},
+    many::{self, Many},
+    reader::{Event, Reader, Setup, Status, Work},
     record,
     settings::{self, Settings},
     text,
@@ -44,6 +45,8 @@ pub struct App {
     note: String,
     error: Option<String>,
     ask: Option<Ask>,
+    /// Окошко «Записать несколько книг».
+    many: Option<Many>,
     help: Option<Tab>,
     shown: bool,
     /// Открыто окошко «Вид».
@@ -107,7 +110,7 @@ fn files(folder: &Path, test: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     found
 }
 
-fn duration(time: Duration) -> String {
+pub(crate) fn duration(time: Duration) -> String {
     let minutes = time.as_secs().div_ceil(60);
     if minutes < 60 { format!("{minutes} мин") } else { format!("{} ч {:02} мин", minutes / 60, minutes % 60) }
 }
@@ -124,7 +127,7 @@ fn items(book: &Book, pointer: Place) -> Vec<(record::Item, bool)> {
         return files.into_iter().map(|f| (Item { name: stem(&f), source: Source::File(f.clone()) }, f == book.path)).collect();
     }
     let current = book.chapter_at(pointer);
-    let name = |i: usize| format!("{:03} - {}", i + 1, chapters::safe_name(&book.chapters[i].name, 60));
+    let name = |i: usize| record::chapter_name(i, &book.chapters[i].name);
     (0..book.chapters.len()).map(|i| (Item { name: name(i), source: Source::Text(book.chapter_text(i).0) }, i == current)).collect()
 }
 
@@ -179,6 +182,7 @@ impl App {
             note: String::new(),
             error: warning,
             ask: None,
+            many: None,
             help: None,
             shown: false,
             view: false,
@@ -256,7 +260,7 @@ impl App {
             self.error = Some("Идёт запись в MP3. Когда она закончится или вы её остановите, откройте книгу ещё раз.".into());
             return;
         }
-        self.ask = None;
+        (self.ask, self.many) = (None, None);
         self.close_maker();
         let same = self.book.as_ref().is_some_and(|b| settings::key(&self.root, &b.path) == settings::key(&self.root, &path));
         if !same && !self.open(&path, false) || !letter.read {
@@ -506,7 +510,7 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
-        if self.error.is_some() || self.ask.is_some() || self.help.is_some() || self.maker.is_some() || self.done.is_some() || self.closing {
+        if self.error.is_some() || self.ask.is_some() || self.many.is_some() || self.help.is_some() || self.maker.is_some() || self.done.is_some() || self.closing {
             return;
         }
         let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
@@ -649,6 +653,9 @@ impl App {
             let ready = self.book.as_ref().is_some_and(|b| b.ready) && !active;
             if ui.add_enabled(ready, egui::Button::new("Записать в MP3…")).on_disabled_hover_text("Нужна открытая книга. Остановите чтение и дождитесь, пока она подготовится").clicked() {
                 self.ask = self.book.as_ref().map(|b| Ask { items: items(b, self.pointer), last: 0, show: true, again: false });
+            }
+            if ui.add_enabled(!active && self.job.is_none(), egui::Button::new("Несколько книг…")).on_hover_text("Записать в MP3 все книги папки с подпапками, например на ночь").on_disabled_hover_text("Остановите чтение и дождитесь, пока книга подготовится").clicked() {
+                self.choose_many();
             }
             ui.checkbox(&mut self.settings.next_file, "Потом следующая глава")
                 .on_hover_text("Дочитав главу, сразу читать следующую");
@@ -811,13 +818,31 @@ impl App {
             };
             ui.add(egui::ProgressBar::new(progress.share()).desired_width(180.0).show_percentage());
             let (index, total) = progress.number;
-            ui.add(egui::Label::new(format!("{left} · глава {index} из {total} · {}", progress.chapter)).truncate());
+            let mut line = left;
+            if let Some((index, total, name)) = &progress.book {
+                line += &format!(" · книга {index} из {total} · {name}");
+            }
+            if total > 0 {
+                line += &format!(" · глава {index} из {total}");
+            }
+            ui.add(egui::Label::new(format!("{line} · {}", progress.chapter)).truncate());
         });
     }
 
     fn record_windows(&mut self, ctx: &egui::Context) {
         if let Some(report) = self.reader.take_report() {
-            let mut message = format!("{}\nЗаписано глав: {}.", if report.stopped { "Запись остановлена." } else { "Запись закончена." }, report.written);
+            if report.pace > 0.0 {
+                self.settings.pace[usize::from(self.settings.fast)] = report.pace;
+            }
+            let end = match () {
+                () if report.stopped => "Запись остановлена.",
+                () if report.broken => "Запись прервана, дальше писать не получилось.",
+                () => "Запись закончена.",
+            };
+            let mut message = format!("{end}\nЗаписано глав: {}.", report.written);
+            if !report.books.is_empty() {
+                message += &format!("\n\nКниги:\n{}", report.books.join("\n"));
+            }
             if !report.problems.is_empty() {
                 message += &format!("\n\nНе записано:\n{}", report.problems.join("\n"));
             }
@@ -843,6 +868,7 @@ impl App {
             }
         }
         self.ask_window(ctx);
+        self.many_window(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && self.reader.recording().active && !self.closing {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.closing = true;
@@ -942,12 +968,50 @@ impl App {
                 Some(setup) => {
                     (self.phrase, self.moved, self.recorded) = (None, false, Some(folder.clone()));
                     self.note.clear();
-                    self.reader.record(setup, items, folder);
+                    self.reader.record(setup, Work::Chapters(items), folder);
                 }
                 None => self.error = Some("Голос не выбран. В списке «Голос» вверху нажмите «Создать голос…».".into()),
             }
         } else if close || modal.should_close() {
             self.ask = None;
+        }
+    }
+
+    fn choose_many(&mut self) {
+        let start = self.many.as_ref().map_or_else(|| self.library(), |m| m.source.clone());
+        if let Some(path) = rfd::FileDialog::new().set_title("Папка с книгами").set_directory(start).pick_folder() {
+            self.many = Some(Many::new(path, &self.records()));
+        }
+    }
+
+    fn many_window(&mut self, ctx: &egui::Context) {
+        let (base, pace, fast) = (self.records(), self.settings.pace, self.settings.fast);
+        let Some(window) = &mut self.many else { return };
+        let act = window.show(ctx, &base, &mut self.settings.fast, pace);
+        if fast != self.settings.fast {
+            self.setup_changed();
+        }
+        match act {
+            None => {}
+            Some(many::Act::Close) => self.many = None,
+            Some(many::Act::Source) => self.choose_many(),
+            Some(many::Act::Target) => {
+                if let Some(path) = rfd::FileDialog::new().set_title("Папка для записей").set_directory(&base).pick_folder() {
+                    self.settings.records = Some(settings::store(&self.root, &path));
+                    self.many = self.many.take().map(|m| m.retarget(&path));
+                }
+            }
+            Some(many::Act::Start(books)) => {
+                self.many = None;
+                match self.setup() {
+                    Some(setup) => {
+                        (self.phrase, self.moved, self.recorded) = (None, false, Some(base.clone()));
+                        self.note.clear();
+                        self.reader.record(setup, Work::Books(books, self.root.clone()), base);
+                    }
+                    None => self.error = Some("Голос не выбран. В списке «Голос» вверху нажмите «Создать голос…».".into()),
+                }
+            }
         }
     }
 
@@ -1052,7 +1116,7 @@ impl App {
         }
         self.record_windows(ctx);
         // Пробел не должен нажимать кнопку, по которой щёлкнули мышью.
-        if self.maker.is_none() && !self.view {
+        if self.maker.is_none() && self.many.is_none() && !self.view {
             ctx.memory_mut(|m| {
                 if let Some(id) = m.focused() {
                     m.surrender_focus(id);
@@ -1065,7 +1129,7 @@ impl App {
         });
         ctx.send_viewport_cmd_to_title(title);
         self.save_later(ctx);
-        let delay = if self.reader.active() || recording || self.job.is_some() || self.maker.is_some() { Duration::from_millis(100) } else { Duration::from_secs(1) };
+        let delay = if self.reader.active() || recording || self.job.is_some() || self.maker.is_some() || self.many.is_some() { Duration::from_millis(100) } else { Duration::from_secs(1) };
         match &self.clock {
             Some(clock) => clock.after(delay),
             None => ctx.request_repaint_after(delay),

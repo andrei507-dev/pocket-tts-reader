@@ -10,6 +10,7 @@ mod help;
 pub mod link;
 pub mod links;
 mod maker;
+mod many;
 pub mod outline;
 pub mod mp3;
 pub mod plan;

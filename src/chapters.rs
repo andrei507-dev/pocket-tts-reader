@@ -198,6 +198,27 @@ pub fn trim(folder: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Готовая книга: из cache или подготовленная заново. None — остановлено.
+/// `save` — положить в cache; очередь записи этого не делает, чтобы не вытеснить книги, которые читают.
+pub fn prepare(root: &Path, prep: &mut Option<Prep>, book: &Path, source: &str, titles: &[String], save: bool, progress: &(dyn Fn(usize, usize) -> bool + Sync)) -> Result<Option<Ready>> {
+    let path = place(root, source, titles);
+    if let Some(ready) = std::fs::read(&path).ok().and_then(|d| serde_json::from_slice::<Ready>(&d).ok()) {
+        return Ok(Some(ready));
+    }
+    let prep = match prep {
+        Some(prep) => prep,
+        None => prep.insert(Prep::open(root)?),
+    };
+    let Some(ready) = Ready::make(prep, book, source, titles, progress) else { return Ok(None) };
+    if ready.text.trim().is_empty() {
+        bail!("В книге нет русского текста.");
+    }
+    if save {
+        let _ = keep(&path, &ready);
+    }
+    Ok(Some(ready))
+}
+
 /// Подготовка книги в фоне.
 pub struct Job {
     state: Arc<State>,
@@ -217,23 +238,11 @@ impl Job {
         let mine = state.clone();
         std::thread::spawn(move || {
             let work = || -> Result<Option<Book>> {
-                let path = place(&root, &source, &titles);
-                let known = std::fs::read(&path).ok().and_then(|d| serde_json::from_slice::<Ready>(&d).ok());
-                let ready = match known {
-                    Some(ready) => ready,
-                    None => {
-                        let progress = |done, total| {
-                            *mine.share.lock().unwrap() = done as f32 / total as f32;
-                            !mine.stop.load(Ordering::Relaxed)
-                        };
-                        let Some(ready) = Ready::make(&Prep::open(&root)?, &book, &source, &titles, &progress) else { return Ok(None) };
-                        if ready.text.trim().is_empty() {
-                            bail!("В книге нет русского текста.");
-                        }
-                        let _ = keep(&path, &ready);
-                        ready
-                    }
+                let progress = |done, total| {
+                    *mine.share.lock().unwrap() = done as f32 / total as f32;
+                    !mine.stop.load(Ordering::Relaxed)
                 };
+                let Some(ready) = prepare(&root, &mut None, &book, &source, &titles, true, &progress)? else { return Ok(None) };
                 Book::whole(&book, &source, &ready, titles).map(Some)
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))

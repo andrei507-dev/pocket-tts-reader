@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub type Place = (usize, usize);
 
 /// Папка рядом с главами, подготовленными 28.12.2026: их исходный текст под теми же именами.
-const ORIGINALS: &str = "оригинал";
+pub(crate) const ORIGINALS: &str = "оригинал";
 
 /// Строки без знаков ударения.
 struct Lines {

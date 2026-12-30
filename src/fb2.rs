@@ -21,6 +21,12 @@ pub fn is_fb2(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("fb2") || e.eq_ignore_ascii_case("zip"))
 }
 
+/// Сколько книг FB2 в архиве.
+pub fn books(path: &Path) -> usize {
+    let archive = std::fs::File::open(path).ok().and_then(|f| zip::ZipArchive::new(f).ok());
+    archive.map_or(0, |a| a.file_names().filter(|n| n.as_ref().is_ok_and(|n| n.to_lowercase().ends_with(".fb2"))).count())
+}
+
 /// Больше книга в архиве не бывает.
 const LIMIT: u64 = 200 << 20;
 
