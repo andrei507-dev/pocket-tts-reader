@@ -1,5 +1,5 @@
 //! Настройки и место в каждой книге: settings.json рядом с программой.
-use crate::book::Place;
+use crate::{book::Place, view::Colors};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -19,13 +19,16 @@ pub struct Settings {
     /// Общая папка записей MP3; пусто — output рядом с программой.
     pub records: Option<String>,
     pub font: f32,
+    pub colors: Colors,
+    /// Окно рисует процессор, а не видеокарта.
+    pub cpu: bool,
     pub window: Option<[f32; 2]>,
     pub places: BTreeMap<String, Place>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { book: None, library: None, voice: None, fast: false, next_file: true, records: None, font: 20.0, window: None, places: BTreeMap::new() }
+        Self { book: None, library: None, voice: None, fast: false, next_file: true, records: None, font: 20.0, colors: Colors::default(), cpu: false, window: None, places: BTreeMap::new() }
     }
 }
 

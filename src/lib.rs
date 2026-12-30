@@ -23,3 +23,5 @@ pub mod speech_rules;
 pub mod text;
 pub mod tokenizer;
 pub mod voice;
+pub mod view;
+pub mod window;

@@ -13,7 +13,8 @@ onnx = ["flow_lm_flow", "flow_lm_flow_int8", "flow_lm_main", "flow_lm_main_int8"
 
 files = {"Pocket-TTS-Reader.exe": root / "target/clean/release/Pocket-TTS-Reader.exe",
          "LICENSE.txt": root / "LICENSE",
-         "Как пользоваться.txt": root / "assets/Как пользоваться.txt"}
+         "Как пользоваться.txt": root / "assets/Как пользоваться.txt",
+         "Запуск без видеокарты.cmd": root / "assets/Запуск без видеокарты.cmd"}
 for name in ["msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"]:
     files[name] = Path(sys.argv[1]) / name
 # Данные и словари — ровно те, что в истории изменений.

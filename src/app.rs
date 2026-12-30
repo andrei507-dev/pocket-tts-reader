@@ -11,6 +11,8 @@ use crate::{
     record,
     settings::{self, Settings},
     text,
+    view::{self, Colors, color},
+    window::Clock,
 };
 use eframe::egui::{self, Color32, Key, Modifiers, Vec2};
 use std::{
@@ -20,10 +22,6 @@ use std::{
 };
 
 const TITLE: &str = "Pocket-TTS Reader";
-// Цвета текста книги.
-const PAPER: Color32 = Color32::from_rgb(0x23, 0x23, 0x2d);
-const INK: Color32 = Color32::from_rgb(0xff, 0xff, 0x7f);
-const PHRASE: Color32 = Color32::from_rgb(0x2c, 0x48, 0x76);
 const MARGIN: f32 = 14.0;
 const VOICES: [&str; 4] = ["wav", "flac", "mp3", "ogg"];
 
@@ -47,6 +45,11 @@ pub struct App {
     error: Option<String>,
     ask: Option<Ask>,
     help: Option<Tab>,
+    shown: bool,
+    /// Открыто окошко «Вид».
+    view: bool,
+    /// Часы для окна, которое рисует процессор.
+    pub clock: Option<Clock>,
     /// Окошко «Создать голос».
     maker: Option<Maker>,
     /// Папка последней записи — для кнопки «Открыть папку».
@@ -125,36 +128,35 @@ fn items(book: &Book, pointer: Place) -> Vec<(record::Item, bool)> {
     (0..book.chapters.len()).map(|i| (Item { name: name(i), source: Source::Text(book.chapter_text(i).0) }, i == current)).collect()
 }
 
-fn galley(ui: &egui::Ui, line: &str, size: f32, width: f32, mark: Option<(usize, usize)>) -> Arc<egui::Galley> {
+fn galley(ui: &egui::Ui, line: &str, (size, colors): (f32, &Colors), width: f32, mark: Option<(usize, usize)>) -> Arc<egui::Galley> {
     let font = egui::FontId::proportional(size);
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
     let byte = |n: usize| line.char_indices().nth(n).map_or(line.len(), |(i, _)| i);
     let (a, b) = mark.map_or((0, 0), |(a, b)| (byte(a), byte(b)));
-    for (part, background) in [(&line[..a], Color32::TRANSPARENT), (&line[a..b], PHRASE), (&line[b..], Color32::TRANSPARENT)] {
+    for (part, background) in [(&line[..a], Color32::TRANSPARENT), (&line[a..b], color(colors.phrase)), (&line[b..], Color32::TRANSPARENT)] {
         if !part.is_empty() || line.is_empty() {
-            job.append(part, 0.0, egui::TextFormat { font_id: font.clone(), color: INK, background, ..Default::default() });
+            job.append(part, 0.0, egui::TextFormat { font_id: font.clone(), color: color(colors.ink), background, ..Default::default() });
         }
     }
-    ui.fonts(|f| f.layout_job(job))
+    ui.fonts_mut(|f| f.layout_job(job))
 }
 
 fn at(galley: &egui::Galley, column: usize) -> egui::Rect {
-    galley.pos_from_ccursor(egui::text::CCursor::new(column))
+    galley.pos_from_cursor(egui::text::CCursor::new(column))
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, root: PathBuf, settings: Settings, warning: Option<String>, letter: Letter) -> Self {
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
-        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    pub fn new(ctx: &egui::Context, root: PathBuf, settings: Settings, warning: Option<String>, letter: Letter) -> Self {
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let fonts = std::env::var_os("WINDIR").map_or("C:\\Windows".into(), PathBuf::from).join("Fonts");
         if let Ok(data) = std::fs::read(fonts.join("segoeui.ttf")) {
             let mut set = egui::FontDefinitions::default();
             set.font_data.insert("segoe".into(), Arc::new(egui::FontData::from_owned(data)));
             set.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "segoe".into());
-            cc.egui_ctx.set_fonts(set);
+            ctx.set_fonts(set);
         }
-        cc.egui_ctx.all_styles_mut(|s| {
+        ctx.all_styles_mut(|s| {
             for (_, font) in &mut s.text_styles {
                 font.size *= 1.12;
             }
@@ -178,6 +180,9 @@ impl App {
             error: warning,
             ask: None,
             help: None,
+            shown: false,
+            view: false,
+            clock: None,
             maker: None,
             recorded: None,
             done: None,
@@ -186,7 +191,7 @@ impl App {
             job: None,
             waiting: false,
             reading: 0,
-            letters: Letters::listen(&root, cc.egui_ctx.clone()),
+            letters: Letters::listen(&root, ctx.clone()),
             settings,
             root,
         };
@@ -616,6 +621,9 @@ impl App {
                 self.setup_changed();
             }
             ui.separator();
+            if ui.selectable_label(self.view, "Вид").on_hover_text("Цвета, размер шрифта").clicked() {
+                self.view = !self.view;
+            }
             if ui.button("Справка").on_hover_text("Клавиши, папки, словари и «О программе» · F1").clicked() {
                 self.help = Some(Tab::Help);
             }
@@ -673,12 +681,14 @@ impl App {
     fn text(&mut self, ui: &mut egui::Ui) {
         let Some(book) = &self.book else {
             ui.centered_and_justified(|ui| {
-                ui.label(egui::RichText::new("Откройте книгу: TXT или FB2.\n\nЩелчок ставит указатель, F5 читает с этого предложения.").color(INK).size(self.settings.font))
+                ui.label(egui::RichText::new("Откройте книгу: TXT или FB2.\n\nЩелчок ставит указатель, F5 читает с этого предложения.").color(color(self.settings.colors.ink)).size(self.settings.font))
             });
             return;
         };
         let page = &mut self.page;
         let size = self.settings.font;
+        let colors = self.settings.colors;
+        let look = (size, &colors);
         let width = ui.available_width() - 2.0 * MARGIN - 14.0;
         page.view = ui.available_height();
         if page.layout != (size, width) || page.heights.len() != book.lines.len() {
@@ -700,7 +710,7 @@ impl App {
         while page.unmeasured < book.lines.len() && started.elapsed() < Duration::from_millis(8) {
             let i = page.unmeasured;
             if !page.measured[i] {
-                let height = galley(ui, &book.lines[i], size, width, None).size().y;
+                let height = galley(ui, &book.lines[i], look, width, None).size().y;
                 if top + page.heights[i] <= page.offset {
                     page.offset += height - page.heights[i];
                 }
@@ -717,7 +727,7 @@ impl App {
         if let Some(target) = page.target.take() {
             let place = |line: usize, column: usize| {
                 let line = line.min(book.lines.len().saturating_sub(1));
-                let galley = galley(ui, book.lines.get(line).map_or("", |l| l), size, width, None);
+                let galley = galley(ui, book.lines.get(line).map_or("", |l| l), look, width, None);
                 let rect = at(&galley, column);
                 let y: f32 = page.heights[..line].iter().sum::<f32>() + MARGIN;
                 (y + rect.top(), y + rect.bottom())
@@ -742,15 +752,15 @@ impl App {
             for (i, line) in book.lines.iter().enumerate() {
                 let height = page.heights[i];
                 if y + height >= visible.top() && y <= visible.bottom() {
-                    let galley = galley(ui, line, size, width, mark(i));
+                    let galley = galley(ui, line, look, width, mark(i));
                     let origin = area.min + Vec2::new(MARGIN, y);
                     if let Some(position) = response.interact_pointer_pos().filter(|p| response.clicked() && (origin.y..origin.y + height).contains(&p.y)) {
-                        clicked = Some((i, galley.cursor_from_pos(position - origin).ccursor.index));
+                        clicked = Some((i, galley.cursor_from_pos(position - origin).index));
                     }
                     let caret = (self.pointer.0 == i).then(|| at(&galley, self.pointer.1).translate(origin.to_vec2()));
-                    ui.painter().galley(origin, galley, INK);
+                    ui.painter().galley(origin, galley, color(colors.ink));
                     if let Some(caret) = caret {
-                        ui.painter().vline(caret.left(), caret.y_range(), egui::Stroke::new(2.0_f32, Color32::WHITE));
+                        ui.painter().vline(caret.left(), caret.y_range(), egui::Stroke::new(2.0_f32, colors.caret()));
                     }
                 }
                 y += height;
@@ -874,7 +884,7 @@ impl App {
             });
             ui.add_space(4.0);
             let shift = ui.input(|i| i.modifiers.shift);
-            let height = (ctx.screen_rect().height() - 330.0).clamp(120.0, 480.0);
+            let height = (ctx.content_rect().height() - 330.0).clamp(120.0, 480.0);
             let mut touched = None;
             egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                 for (i, (item, on)) in ask.items.iter_mut().enumerate() {
@@ -955,8 +965,6 @@ impl App {
         let when = *self.save_at.get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
         if Instant::now() >= when {
             self.save();
-        } else {
-            ctx.request_repaint_after(Duration::from_secs(2));
         }
     }
 
@@ -970,7 +978,26 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        // Первый кадр уже на экране.
+        if !self.shown && ui.ctx().cumulative_pass_nr() >= 2 {
+            self.shown = true;
+            crate::window::shown(&self.root);
+        }
+        self.frame(ui);
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.finish();
+    }
+}
+
+impl App {
+    /// Один кадр окна, кто бы его ни рисовал.
+    pub fn frame(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
+        let colors = self.settings.colors;
+        ctx.set_theme(if colors.light() { egui::Theme::Light } else { egui::Theme::Dark });
         if self.reader.silent {
             // Проверка без звука: время идёт, как при настоящем чтении.
             let step = ctx.input(|i| i.unstable_dt).min(1.0);
@@ -992,17 +1019,17 @@ impl eframe::App for App {
         self.follow();
         self.keys(ctx);
         let recording = self.reader.recording().active;
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+        egui::Panel::top("top").show_inside(ui, |ui| {
             ui.add_space(4.0);
             ui.add_enabled_ui(!recording, |ui| self.top(ui));
             ui.add_space(4.0);
         });
-        egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
+        egui::Panel::bottom("bottom").show_inside(ui, |ui| {
             ui.add_space(4.0);
             if recording { self.record_row(ui) } else { self.bottom(ui) }
             ui.add_space(4.0);
         });
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(PAPER)).show(ctx, |ui| self.text(ui));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(color(colors.paper))).show_inside(ui, |ui| self.text(ui));
         if let Some(message) = self.error.clone() {
             let modal = egui::Modal::new("error".into()).show(ctx, |ui| {
                 ui.set_max_width(520.0);
@@ -1020,9 +1047,12 @@ impl eframe::App for App {
         if self.error.is_none() && self.help.is_none() {
             self.maker_window(ctx);
         }
+        if self.view {
+            view::show(ctx, &mut self.settings, &mut self.view);
+        }
         self.record_windows(ctx);
         // Пробел не должен нажимать кнопку, по которой щёлкнули мышью.
-        if self.maker.is_none() {
+        if self.maker.is_none() && !self.view {
             ctx.memory_mut(|m| {
                 if let Some(id) = m.focused() {
                     m.surrender_focus(id);
@@ -1035,10 +1065,14 @@ impl eframe::App for App {
         });
         ctx.send_viewport_cmd_to_title(title);
         self.save_later(ctx);
-        ctx.request_repaint_after(if self.reader.active() || recording || self.job.is_some() || self.maker.is_some() { Duration::from_millis(100) } else { Duration::from_secs(1) });
+        let delay = if self.reader.active() || recording || self.job.is_some() || self.maker.is_some() { Duration::from_millis(100) } else { Duration::from_secs(1) };
+        match &self.clock {
+            Some(clock) => clock.after(delay),
+            None => ctx.request_repaint_after(delay),
+        }
     }
 
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+    pub fn finish(&mut self) {
         self.reader.stop();
         self.reader.stop_recording();
         self.remember();
