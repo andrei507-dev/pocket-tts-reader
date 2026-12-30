@@ -479,14 +479,14 @@ fn work(shared: &Shared, progress: &record::Shared, receive: &mpsc::Receiver<Mes
                         report.problems.extend(result.err().map(|e| format!("{e:#}")));
                     }
                     Work::Books(books, root) => {
-                        let (mut prep, count) = (None, books.len());
+                        let count = books.len();
                         for (i, book) in books.iter().enumerate() {
                             let (old, letters) = {
                                 let mut progress = progress.lock();
                                 progress.book = Some((i + 1, count, book.name.clone()));
                                 (report.problems.len(), progress.letters)
                             };
-                            let result = step(&mut warm, &mut report, &mut |tools, report| tools.book(&root, &mut prep, book, &folder, report));
+                            let result = step(&mut warm, &mut report, &mut |tools, report| tools.book(&root, book, &folder, report));
                             report.problems.extend(result.err().map(|e| format!("{e:#}")));
                             for problem in &mut report.problems[old..] {
                                 *problem = format!("{} — {problem}", book.name);

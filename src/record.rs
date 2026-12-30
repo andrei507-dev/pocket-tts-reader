@@ -4,7 +4,6 @@ use crate::{
     chapters,
     engine::{Engine, Voice},
     mp3::Mp3,
-    prep::Prep,
     reader::render,
     speech_rules::SpeechRules,
     text,
@@ -277,7 +276,7 @@ impl Tools<'_> {
     }
 
     /// Книга из очереди: подготовить и записать главы, которых ещё нет.
-    pub fn book(&self, root: &Path, prep: &mut Option<Prep>, task: &Task, base: &Path, report: &mut Report) -> Result<()> {
+    pub fn book(&self, root: &Path, task: &Task, base: &Path, report: &mut Report) -> Result<()> {
         if let Some(home) = task.path.parent()
             && !back(home, self.shared, self.stop)
         {
@@ -290,7 +289,7 @@ impl Tools<'_> {
             vec![(task.path.file_stem().unwrap_or_default().to_string_lossy().into(), book.text_from((0, 0)).0)]
         } else {
             let source = book.source();
-            let Some(ready) = chapters::prepare(root, prep, &task.path, &source, &book.titles, false, &|_, _| !self.stopped())? else {
+            let Some(ready) = chapters::prepare(root, &task.path, &source, &book.titles, false, &|_, _| !self.stopped())? else {
                 report.stopped = true;
                 return Ok(());
             };
