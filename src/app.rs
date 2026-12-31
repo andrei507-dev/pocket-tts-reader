@@ -15,7 +15,7 @@ use crate::{
     view::{self, Colors, color},
     window::Clock,
 };
-use eframe::egui::{self, Color32, Key, Modifiers, Vec2};
+use eframe::egui::{self, Color32, Key, Modifiers, RichText, Vec2};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -73,12 +73,21 @@ pub struct App {
 
 /// Окошко «Записать в MP3».
 struct Ask {
-    items: Vec<(record::Item, bool)>,
+    rows: Vec<Row>,
     /// Последняя тронутая галочка: щелчок с Shift отмечает всё до неё.
     last: usize,
     /// Прокрутить список к открытой главе.
     show: bool,
     again: bool,
+}
+
+/// Глава в этом окошке.
+struct Row {
+    item: record::Item,
+    on: bool,
+    /// Букв для голоса, 0 — неизвестно.
+    letters: usize,
+    minor: bool,
 }
 
 /// Прокрутка книги. Высота строк измеряется понемногу, чтобы длинная книга открывалась сразу.
@@ -115,20 +124,35 @@ pub(crate) fn duration(time: Duration) -> String {
     if minutes < 60 { format!("{minutes} мин") } else { format!("{} ч {:02} мин", minutes / 60, minutes % 60) }
 }
 
+/// «Глава первая · 20 мин», короткие и служебные части бледнее.
+fn chapter_label(name: &str, letters: usize, minor: bool) -> RichText {
+    let text = if letters > 0 { format!("{name} · {}", duration(record::sound(letters))).replace(" мин", "\u{a0}мин") } else { name.into() };
+    if minor { RichText::new(text).weak() } else { RichText::new(text) }
+}
+
 fn stem(path: &Path) -> String {
     path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// Что можно записать: главы книги или файлы папки с готовыми главами. Отмечена открытая глава.
-fn items(book: &Book, pointer: Place) -> Vec<(record::Item, bool)> {
+fn rows(book: &Book, pointer: Place) -> Vec<Row> {
     use record::{Item, Source};
     if book.chapters.is_empty() {
         let files = book.path.parent().map(record::chapters).unwrap_or_default();
-        return files.into_iter().map(|f| (Item { name: stem(&f), source: Source::File(f.clone()) }, f == book.path)).collect();
+        let row = |f: PathBuf| {
+            let letters = std::fs::read_to_string(&f).map_or(0, |t| text::letters(&t));
+            Row { on: f == book.path, letters, minor: false, item: Item { name: stem(&f), source: Source::File(f) } }
+        };
+        return files.into_iter().map(row).collect();
     }
     let current = book.chapter_at(pointer);
-    let name = |i: usize| record::chapter_name(i, &book.chapters[i].name);
-    (0..book.chapters.len()).map(|i| (Item { name: name(i), source: Source::Text(book.chapter_text(i).0) }, i == current)).collect()
+    let row = |(i, c): (usize, &crate::book::Chapter)| Row {
+        item: Item { name: record::chapter_name(i, &c.name), source: Source::Text(book.chapter_text(i).0) },
+        on: i == current,
+        letters: c.letters,
+        minor: chapters::minor(&c.name, c.letters),
+    };
+    book.chapters.iter().enumerate().map(row).collect()
 }
 
 fn galley(ui: &egui::Ui, line: &str, (size, colors): (f32, &Colors), width: f32, mark: Option<(usize, usize)>) -> Arc<egui::Galley> {
@@ -571,7 +595,14 @@ impl App {
                         let opened = ui.data(|d| d.get_temp::<u64>(id)).is_none_or(|last| last + 1 < pass);
                         ui.data_mut(|d| d.insert_temp(id, pass));
                         for (i, chapter) in list.iter().enumerate() {
-                            let row = ui.selectable_label(i == current, &chapter.name);
+                            // Слишком длинное имя растянуло бы список на весь экран.
+                            let mut name: String = chapter.name.chars().take(70).collect();
+                            if name.len() < chapter.name.len() {
+                                name = format!("{}…", name.trim_end());
+                            }
+                            // На цвете выбранной строки бледное не видно.
+                            let minor = i != current && chapters::minor(&chapter.name, chapter.letters);
+                            let row = ui.selectable_label(i == current, chapter_label(&name, chapter.letters, minor));
                             if i == current && opened {
                                 row.scroll_to_me(Some(egui::Align::Center));
                             }
@@ -580,6 +611,8 @@ impl App {
                             }
                         }
                     });
+                // Отдельно от имени: длинное имя обрезается, а время должно быть видно.
+                ui.label(duration(record::sound(list[current].letters))).on_hover_text("Примерно столько звучит вся глава");
                 if let Some(place) = chosen {
                     self.pointer = place;
                     self.page.target = Some(Target::Show(place));
@@ -652,7 +685,7 @@ impl App {
             }
             let ready = self.book.as_ref().is_some_and(|b| b.ready) && !active;
             if ui.add_enabled(ready, egui::Button::new("Записать в MP3…")).on_disabled_hover_text("Нужна открытая книга. Остановите чтение и дождитесь, пока она подготовится").clicked() {
-                self.ask = self.book.as_ref().map(|b| Ask { items: items(b, self.pointer), last: 0, show: true, again: false });
+                self.ask = self.book.as_ref().map(|b| Ask { rows: rows(b, self.pointer), last: 0, show: true, again: false });
             }
             if ui.add_enabled(!active && self.job.is_none(), egui::Button::new("Несколько книг…")).on_hover_text("Записать в MP3 все книги папки с подпапками, например на ночь").on_disabled_hover_text("Остановите чтение и дождитесь, пока книга подготовится").clicked() {
                 self.choose_many();
@@ -688,7 +721,7 @@ impl App {
     fn text(&mut self, ui: &mut egui::Ui) {
         let Some(book) = &self.book else {
             ui.centered_and_justified(|ui| {
-                ui.label(egui::RichText::new("Откройте книгу: TXT или FB2.\n\nЩелчок ставит указатель, F5 читает с этого предложения.").color(color(self.settings.colors.ink)).size(self.settings.font))
+                ui.label(RichText::new("Откройте книгу: TXT или FB2.\n\nЩелчок ставит указатель, F5 читает с этого предложения.").color(color(self.settings.colors.ink)).size(self.settings.font))
             });
             return;
         };
@@ -898,12 +931,15 @@ impl App {
             ui.set_width(560.0);
             ui.heading("Записать в MP3");
             ui.add_space(6.0);
-            let done: Vec<bool> = ask.items.iter().map(|(item, _)| record::target(&folder, &item.name).exists()).collect();
+            let done: Vec<bool> = ask.rows.iter().map(|r| record::target(&folder, &r.item.name).exists()).collect();
             ui.horizontal(|ui| {
-                ui.label(format!("Отмечено глав: {} из {}", ask.items.iter().filter(|i| i.1).count(), ask.items.len()));
+                let marked = ask.rows.iter().filter(|r| r.on);
+                let (count, letters) = marked.fold((0, 0), |(n, sum), r| (n + 1, sum + r.letters));
+                let time = if letters > 0 { format!(" · {} звука", duration(record::sound(letters))) } else { String::new() };
+                ui.label(format!("Отмечено глав: {count} из {}{time}", ask.rows.len()));
                 for (label, on) in [("Все", true), ("Ни одной", false)] {
                     if ui.button(label).clicked() {
-                        ask.items.iter_mut().for_each(|i| i.1 = on);
+                        ask.rows.iter_mut().for_each(|r| r.on = on);
                     }
                 }
                 ui.weak("Shift — подряд");
@@ -913,10 +949,10 @@ impl App {
             let height = (ctx.content_rect().height() - 330.0).clamp(120.0, 480.0);
             let mut touched = None;
             egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
-                for (i, (item, on)) in ask.items.iter_mut().enumerate() {
-                    let label = if done[i] { format!("{} · записана", item.name) } else { item.name.clone() };
+                for (i, Row { item, on, letters, minor }) in ask.rows.iter_mut().enumerate() {
+                    let name = if done[i] { format!("{} · записана", item.name) } else { item.name.clone() };
                     let first = ask.show && *on;
-                    let row = ui.checkbox(on, label);
+                    let row = ui.checkbox(on, chapter_label(&name, *letters, *minor));
                     if first {
                         ask.show = false;
                         ask.last = i;
@@ -929,7 +965,7 @@ impl App {
             });
             if let Some((i, on)) = touched {
                 if shift {
-                    ask.items[i.min(ask.last)..=i.max(ask.last)].iter_mut().for_each(|item| item.1 = on);
+                    ask.rows[i.min(ask.last)..=i.max(ask.last)].iter_mut().for_each(|r| r.on = on);
                 }
                 ask.last = i;
             }
@@ -937,12 +973,12 @@ impl App {
             ui.label(format!("Куда: {}", folder.display()));
             browse = ui.button("Другая папка…").clicked();
             ui.add_space(6.0);
-            let ready = ask.items.iter().zip(&done).filter(|(item, done)| item.1 && **done).count();
+            let ready = ask.rows.iter().zip(&done).filter(|(r, done)| r.on && **done).count();
             if ready > 0 {
                 ui.checkbox(&mut ask.again, format!("Записать заново уже готовые: {ready}"));
             }
-            let chosen = |(item, done): &(&(record::Item, bool), &bool)| item.1 && (ask.again || !**done);
-            let count = ask.items.iter().zip(&done).filter(chosen).count();
+            let chosen = |(row, done): &(&Row, &bool)| row.on && (ask.again || !**done);
+            let count = ask.rows.iter().zip(&done).filter(chosen).count();
             let quality = if self.settings.fast { "быстрое" } else { "полное" };
             ui.label(format!("Качество: {quality}. Компьютер не уснёт, пока идёт запись."));
             ui.add_space(8.0);
@@ -953,7 +989,7 @@ impl App {
                     _ => format!("Записать: {count}"),
                 };
                 if ui.add_enabled(count > 0, egui::Button::new(label)).clicked() {
-                    start = Some(ask.items.iter().zip(&done).filter(chosen).map(|(item, _)| item.0.clone()).collect::<Vec<_>>());
+                    start = Some(ask.rows.iter().zip(&done).filter(chosen).map(|(row, _)| row.item.clone()).collect::<Vec<_>>());
                 }
                 close = ui.button("Отмена").clicked();
             });

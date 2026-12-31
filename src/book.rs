@@ -23,6 +23,8 @@ pub struct Chapter {
     line: usize,
     /// Где глава начинается на экране.
     pub place: Place,
+    /// Букв для голоса: по ним видно, сколько глава будет звучать.
+    pub letters: usize,
 }
 
 pub struct Book {
@@ -119,11 +121,13 @@ impl Book {
         let (raw, shown) = (split(&ready.text), Lines::new(&split(source)));
         let voice = Lines::new(&raw);
         let links = Links::new(&voice.lines, &shown.lines).context("В книге нет русского текста.")?;
-        let chapters = ready.chapters.iter().map(|(start, name)| {
-            let line = ready.text[..*start].matches('\n').count();
+        let starts: Vec<usize> = ready.chapters.iter().map(|c| ready.text[..c.0].matches('\n').count()).collect();
+        let chapters = ready.chapters.iter().enumerate().map(|(i, (_, name))| {
+            let line = starts[i];
+            let end = starts.get(i + 1).map_or(voice.before[voice.lines.len()], |&next| voice.before[next]);
             let letter = voice.before[line];
             let first = if line == 0 { None } else { links.shown(letter, letter + 1) };
-            Chapter { name: name.clone(), line, place: first.map_or((0, 0), |(letter, _)| (shown.place(letter).0, 0)) }
+            Chapter { name: name.clone(), line, place: first.map_or((0, 0), |(letter, _)| (shown.place(letter).0, 0)), letters: end - letter }
         });
         let chapters = chapters.collect();
         let Lines { lines, before } = shown;

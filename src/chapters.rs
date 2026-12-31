@@ -15,6 +15,8 @@ use crate::{plan, text};
 
 /// Столько подготовленных книг и столько же копий сетевых хранится, старые удаляются.
 const KEEP: usize = 40;
+/// Всё, что стоит до первого заголовка.
+const START: &str = "Начало книги";
 
 /// Одинаково ли читаются две строки: без ударений, знаков, регистра и «ё».
 fn key(line: &str) -> String {
@@ -58,7 +60,7 @@ pub fn find(source: &str, titles: &[(String, String)]) -> Vec<(usize, String)> {
     let mut found = without_lists(source, found);
     match found.first_mut() {
         Some(first) if source[..first.0].trim().is_empty() => first.0 = 0,
-        _ => found.insert(0, (0, "Начало книги".into())),
+        _ => found.insert(0, (0, START.into())),
     }
     found
 }
@@ -119,6 +121,14 @@ fn without_lists(source: &str, found: Vec<(usize, String)>) -> Vec<(usize, Strin
         i += 1;
     }
     kept
+}
+
+/// Короткая или служебная часть: в списках она бледнее. Решает человек, сама программа ничего не пропускает.
+pub fn minor(name: &str, letters: usize) -> bool {
+    let sound = crate::record::sound(letters).as_secs();
+    let service = ["содержание", "оглавление", "примечания", "сноски", "аннотация", "библиография", "список литературы"];
+    // Длинное «Начало книги» — это сама книга, в которой не нашлось заголовков.
+    sound < 60 || service.contains(&no_yo(&name.trim_matches([' ', '.']).to_lowercase()).as_str()) || (name == START && sound < 120)
 }
 
 rx!(FORBIDDEN, r#"[<>:"/\\|?*\x00-\x1f]"#);
@@ -291,6 +301,12 @@ mod tests {
         assert_eq!(names(&text, &["1", "2", "3", "4"]), ["Глава первая", "Примечания"]);
         let text = format!("Книга.\n\n1\n2\n3\n4\n\n1\n\n{body}\n\n2\n\n{body}\n\n3\n\n{body}\n\n4\n\n{body}");
         assert_eq!(names(&text, &["1", "2", "3", "4", "1", "2", "3", "4"]), ["Начало книги", "Глава 1", "Глава 2", "Глава 3", "Глава 4"]);
+    }
+
+    #[test]
+    fn short_and_service_parts_are_minor() {
+        assert!(minor("Начало книги", 900) && minor("ПРИМЕЧАНИЯ", 50_000) && minor("Эпиграф", 200));
+        assert!(!minor("Начало книги", 50_000) && !minor("Послесловие", 9_000) && !minor("Глава первая", 9_000));
     }
 
     #[test]
