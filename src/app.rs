@@ -119,6 +119,8 @@ fn files(folder: &Path, test: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     found
 }
 
+pub(crate) const BY_AUTHOR: &str = "Папка автора, а в ней папки его книг. Автор берётся из FB2; у TXT его нет, там всё остаётся как обычно.\nНачатая книга продолжается в прежней папке.";
+
 pub(crate) fn duration(time: Duration) -> String {
     let minutes = time.as_secs().div_ceil(60);
     if minutes < 60 { format!("{minutes} мин") } else { format!("{} ч {:02} мин", minutes / 60, minutes % 60) }
@@ -356,7 +358,8 @@ impl App {
         self.job = None;
         let waiting = std::mem::take(&mut self.waiting);
         match result {
-            Ok(book) => {
+            Ok(mut book) => {
+                book.author = self.book.take().and_then(|b| b.author);
                 self.book = Some(book);
                 if waiting {
                     self.play();
@@ -822,21 +825,30 @@ impl App {
         self.settings.records.as_ref().map_or(self.root.join("output"), |f| settings::restore(&self.root, f))
     }
 
-    /// Куда писать: папка записей и в ней папка книги.
-    fn record_folder(&self) -> PathBuf {
+    /// Куда писать: папка записей и в ней папка книги. true — книга начата в другой папке и продолжится там.
+    fn record_folder(&self) -> (PathBuf, bool) {
         let base = self.records();
-        let Some(book) = &self.book else { return base };
+        let Some(book) = &self.book else { return (base, false) };
         if !book.chapters.is_empty() {
             let name = chapters::safe_name(&chapters::title(&book.path), 70);
             // Сюда писались главы этой книги, когда она готовилась в отдельную папку.
             let earlier = base.join(format!("{name} — для озвучки"));
-            return if earlier.is_dir() { earlier } else { base.join(name) };
+            if earlier.is_dir() {
+                return (earlier, self.settings.by_author && book.author.is_some());
+            }
+            let plain = PathBuf::from(name);
+            let author = book.author.as_ref().map_or_else(|| plain.clone(), |a| record::with_author(&base, &plain, a));
+            let places = [plain, author].map(|f| (base.join(&f), record::recorded(&base.join(f))));
+            let folder = record::place(&places, self.settings.by_author).0.clone();
+            let moved = folder != places[usize::from(self.settings.by_author)].0;
+            return (folder, moved);
         }
         // Книга лежит прямо в папке output: своя папка ей не нужна.
-        match book.path.parent().and_then(|p| p.file_name()) {
+        let folder = match book.path.parent().and_then(|p| p.file_name()) {
             Some(name) if name != "output" => base.join(name),
             _ => base,
-        }
+        };
+        (folder, false)
     }
 
     fn record_row(&mut self, ui: &mut egui::Ui) {
@@ -924,7 +936,8 @@ impl App {
     }
 
     fn ask_window(&mut self, ctx: &egui::Context) {
-        let folder = self.record_folder();
+        let (folder, moved) = self.record_folder();
+        let author = self.book.as_ref().filter(|b| !b.chapters.is_empty()).and_then(|b| b.author.clone());
         let Some(ask) = &mut self.ask else { return };
         let (mut start, mut close, mut browse) = (None, false, false);
         let modal = egui::Modal::new("record".into()).show(ctx, |ui| {
@@ -946,7 +959,7 @@ impl App {
             });
             ui.add_space(4.0);
             let shift = ui.input(|i| i.modifiers.shift);
-            let height = (ctx.content_rect().height() - 330.0).clamp(120.0, 480.0);
+            let height = (ctx.content_rect().height() - 360.0).clamp(120.0, 480.0);
             let mut touched = None;
             egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
                 for (i, Row { item, on, letters, minor }) in ask.rows.iter_mut().enumerate() {
@@ -972,6 +985,12 @@ impl App {
             ui.add_space(6.0);
             ui.label(format!("Куда: {}", folder.display()));
             browse = ui.button("Другая папка…").clicked();
+            if let Some(author) = &author {
+                ui.checkbox(&mut self.settings.by_author, format!("Раскладывать по авторам: {}", author.name)).on_hover_text(BY_AUTHOR);
+                if moved {
+                    ui.weak("Главы этой книги уже есть в прежней папке, новые попадут туда же.");
+                }
+            }
             ui.add_space(6.0);
             let ready = ask.rows.iter().zip(&done).filter(|(r, done)| r.on && **done).count();
             if ready > 0 {
@@ -1023,7 +1042,7 @@ impl App {
     fn many_window(&mut self, ctx: &egui::Context) {
         let (base, pace, fast) = (self.records(), self.settings.pace, self.settings.fast);
         let Some(window) = &mut self.many else { return };
-        let act = window.show(ctx, &base, &mut self.settings.fast, pace);
+        let act = window.show(ctx, &base, &mut self.settings.fast, &mut self.settings.by_author, pace);
         if fast != self.settings.fast {
             self.setup_changed();
         }

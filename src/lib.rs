@@ -1,6 +1,7 @@
 //! Синтез речи Pocket TTS на процессоре через ONNX Runtime.
 pub mod app;
 pub mod audio;
+pub mod authors;
 pub mod book;
 pub mod chapters;
 pub mod copies;

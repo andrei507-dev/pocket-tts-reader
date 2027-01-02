@@ -18,6 +18,8 @@ pub struct Settings {
     pub next_file: bool,
     /// Общая папка записей MP3; пусто — output рядом с программой.
     pub records: Option<String>,
+    /// Папка автора, а в ней папки его книг.
+    pub by_author: bool,
     /// Букв в секунду при последней записи в полном и быстром качестве, чтобы оценить время следующей.
     pub pace: [f32; 2],
     pub font: f32,
@@ -30,7 +32,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { book: None, library: None, voice: None, fast: false, next_file: true, records: None, pace: [0.0; 2], font: 20.0, colors: Colors::default(), cpu: false, window: None, places: BTreeMap::new() }
+        Self { book: None, library: None, voice: None, fast: false, next_file: true, records: None, by_author: false, pace: [0.0; 2], font: 20.0, colors: Colors::default(), cpu: false, window: None, places: BTreeMap::new() }
     }
 }
 

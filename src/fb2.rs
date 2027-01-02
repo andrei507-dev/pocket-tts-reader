@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use roxmltree::{Document, Node, ParsingOptions};
 
+use crate::authors::Author;
 use crate::prep::util::{group, rx, sub};
 
 pub struct Fb2 {
@@ -15,6 +16,7 @@ pub struct Fb2 {
     pub titles: Vec<String>,
     /// Подзаголовки: заменяют главы, если других заголовков нет.
     pub subtitles: Vec<String>,
+    pub authors: Vec<Author>,
 }
 
 pub fn is_fb2(path: &Path) -> bool {
@@ -200,6 +202,17 @@ impl Writer {
     }
 }
 
+/// Авторы книги, а не файла и не перевода.
+fn authors(root: Node) -> Vec<Author> {
+    fn inner<'a, 'b>(node: Node<'a, 'b>, name: &str) -> Option<Node<'a, 'b>> {
+        node.children().find(|c| named(*c, &[name]))
+    }
+    let text = |node: Node, name: &str| inner(node, name).map(|n| squeeze(&n.descendants().filter(Node::is_text).filter_map(|t| t.text()).collect::<String>())).unwrap_or_default();
+    let info = inner(root, "description").and_then(|d| inner(d, "title-info"));
+    let found = info.into_iter().flat_map(|i| i.children().filter(|c| named(*c, &["author"])));
+    found.map(|a| Author { first: text(a, "first-name"), last: text(a, "last-name"), nick: text(a, "nickname") }).collect()
+}
+
 fn convert(source: &str) -> Result<Fb2> {
     let options = || ParsingOptions { allow_dtd: true, ..Default::default() };
     let (fixed, plain);
@@ -256,7 +269,7 @@ fn convert(source: &str) -> Result<Fb2> {
     if w.lines.is_empty() {
         bail!("В файле нет текста книги.");
     }
-    Ok(Fb2 { text: w.lines.join("\n") + "\n", titles: w.titles, subtitles: w.subtitles })
+    Ok(Fb2 { text: w.lines.join("\n") + "\n", titles: w.titles, subtitles: w.subtitles, authors: authors(document.root_element()) })
 }
 
 #[cfg(test)]
@@ -264,7 +277,7 @@ mod tests {
     use super::*;
 
     const BOOK: &str = r##"<?xml version="1.0" encoding="utf-8"?>
-<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink"><description/>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink"><description><title-info><author><first-name> Анна </first-name><last-name>Литвинова</last-name></author><translator><last-name>Нет</last-name></translator></title-info><document-info><author><nickname>scan</nickname></author></document-info></description>
 <body><section><title><p>Глава 1</p></title><p>Том&nbsp;& <emphasis>Джер</emphasis>ри<a l:href="#n1" type="note">[1]</a>.</p><p>***</p><p>Конец.</p></section></body>
 <body name="notes"><title><p>Notes</p></title><section id="n1"><title><p>1</p></title><p>Мышь.</p></section></body></FictionBook>"##;
 
@@ -273,6 +286,7 @@ mod tests {
         let book = convert(BOOK).unwrap();
         assert_eq!(book.text, "    Глава 1\n\n    Том & Джерри.\n\n    * * *\n\n    Конец.\n\n    Примечания\n\n    1. Мышь.\n");
         assert_eq!(book.titles, ["Глава 1", "Примечания"]);
+        assert_eq!(book.authors, [Author { first: "Анна".into(), last: "Литвинова".into(), nick: String::new() }]);
     }
 
     #[test]

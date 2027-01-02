@@ -1,5 +1,6 @@
 //! Запись глав в MP3: что писать, ход записи и итог.
 use crate::{
+    authors,
     book::Book,
     chapters,
     engine::{Engine, Voice},
@@ -117,6 +118,25 @@ pub fn target(folder: &Path, name: &str) -> PathBuf {
 pub fn recorded(folder: &Path) -> usize {
     let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
     files.filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("mp3"))).count()
+}
+
+/// Папка книги и сколько глав в ней уже есть: обычная и внутри папки автора.
+pub type Places = [(PathBuf, usize); 2];
+
+/// Какая из двух папок нужна. Начатая книга продолжается там, где лежат её главы: иначе они записались бы ещё раз.
+pub fn place(places: &Places, by_author: bool) -> &(PathBuf, usize) {
+    let (wanted, other) = (&places[usize::from(by_author)], &places[usize::from(!by_author)]);
+    if wanted.1 == 0 && other.1 > 0 { other } else { wanted }
+}
+
+/// Папка книги внутри папки автора; книга, которая уже лежит у этого автора, остаётся на месте.
+pub fn with_author(base: &Path, folder: &Path, author: &authors::Shelf) -> PathBuf {
+    let parent = folder.parent().unwrap_or(Path::new(""));
+    let here = base.file_name().map(Path::new).unwrap_or(Path::new(""));
+    match folder.file_name() {
+        Some(name) if !authors::inside(here, author) && !authors::inside(parent, author) => parent.join(&author.name).join(name),
+        _ => folder.into(),
+    }
 }
 
 /// Имя файла главы без расширения.

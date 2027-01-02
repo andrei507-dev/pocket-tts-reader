@@ -1,5 +1,5 @@
 //! Книга в окне: чистый текст строк, место указателя и связь фраз с текстом.
-use crate::{chapters::Ready, fb2, links::Links, outline, plan, text};
+use crate::{authors, chapters::Ready, fb2, links::Links, outline, plan, text};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
@@ -40,6 +40,8 @@ pub struct Book {
     pub titles: Vec<String>,
     /// Главы книги, открытой целиком. Пусто — это одна готовая глава или книга ещё не подготовлена.
     pub chapters: Vec<Chapter>,
+    /// Папка автора, если он указан в книге.
+    pub author: Option<authors::Shelf>,
     /// Можно читать: ударения расставлены.
     pub ready: bool,
 }
@@ -89,7 +91,7 @@ impl Book {
     pub fn open(path: &Path) -> Result<Self> {
         if fb2::is_fb2(path) {
             let book = fb2::read(path)?;
-            return Ok(Self { titles: outline::titles(&book.text, &book.titles, &book.subtitles), ..Self::new(path, &book.text) });
+            return Ok(Self { titles: outline::titles(&book.text, &book.titles, &book.subtitles), author: authors::shelf(&book.authors), ..Self::new(path, &book.text) });
         }
         let data = std::fs::read(path).with_context(|| format!("Не открывается {}", path.display()))?;
         if data.contains(&0) {
@@ -131,7 +133,7 @@ impl Book {
         });
         let chapters = chapters.collect();
         let Lines { lines, before } = shown;
-        Ok(Self { path: path.into(), lines, before, raw, voice: Some((voice, links)), titles, chapters, ready: true })
+        Ok(Self { path: path.into(), lines, before, raw, voice: Some((voice, links)), titles, chapters, author: None, ready: true })
     }
 
     /// На экране исходный текст, а не подготовленный.
@@ -142,7 +144,7 @@ impl Book {
     pub fn new(path: &Path, source: &str) -> Self {
         let raw = split(source);
         let Lines { lines, before } = Lines::new(&raw);
-        let mut book = Self { path: path.into(), lines, raw, before, voice: None, titles: Vec::new(), chapters: Vec::new(), ready: false };
+        let mut book = Self { path: path.into(), lines, raw, before, voice: None, titles: Vec::new(), chapters: Vec::new(), author: None, ready: false };
         book.ready = book.prepared();
         book
     }

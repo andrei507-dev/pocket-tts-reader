@@ -1,6 +1,7 @@
 //! «Записать несколько книг»: поиск книг в папке с подпапками и окошко со списком.
 use crate::{
     app::duration,
+    authors,
     book::Book,
     chapters, fb2,
     record::{self, Task},
@@ -25,12 +26,10 @@ struct Found {
     path: PathBuf,
     /// Путь внутри выбранной папки, как его видит человек.
     name: String,
-    /// Папка будущих записей внутри общей.
-    folder: PathBuf,
+    /// Папки будущих записей внутри общей и сколько глав там уже есть: обычная и с папкой автора.
+    places: record::Places,
     /// Сколько в книге букв; None — ещё не посчитано.
     letters: Option<Result<usize, String>>,
-    /// Сколько глав уже записано.
-    done: usize,
     /// Книг в архиве: запишется только первая.
     inside: usize,
 }
@@ -91,20 +90,25 @@ fn walk(folder: &Path, skip: &Path, add: &mut dyn FnMut(PathBuf, usize) -> bool)
     })
 }
 
-/// Папка записей книги: те же подпапки, что в библиотеке, и папка с именем книги.
-fn target(inner: &Path, taken: &mut HashMap<PathBuf, usize>) -> PathBuf {
-    let folder = inner.with_file_name(chapters::safe_name(&chapters::title(inner), 70));
+/// Две книги не должны смешать главы в одной папке.
+fn unique(folder: PathBuf, taken: &mut HashMap<PathBuf, usize>) -> PathBuf {
     let count = taken.entry(folder.to_string_lossy().to_lowercase().into()).or_default();
     *count += 1;
-    // «Книга.fb2» и «Книга.txt» рядом не должны смешать главы.
     if *count == 1 { folder } else { folder.with_file_name(format!("{} ({count})", folder.file_name().unwrap_or_default().to_string_lossy())) }
 }
 
-fn measure(path: &Path) -> Result<usize, String> {
-    let count = || Book::open(path).map(|b| (b.ready, text::letters(&b.source())));
+/// Папка записей книги: те же подпапки, что в библиотеке, и папка с именем книги.
+fn target(inner: &Path, taken: &mut HashMap<PathBuf, usize>) -> PathBuf {
+    unique(inner.with_file_name(chapters::safe_name(&chapters::title(inner), 70)), taken)
+}
+
+/// Сколько в книге букв и папка её автора.
+fn measure(path: &Path) -> Result<(usize, Option<authors::Shelf>), String> {
+    // Готовая глава своей папки не получает.
+    let count = || Book::open(path).map(|b| (text::letters(&b.source()), b.author.filter(|_| !b.ready)));
     match std::panic::catch_unwind(count) {
-        Ok(Ok((_, 0))) => Err("нет текста".into()),
-        Ok(Ok((_, letters))) => Ok(letters),
+        Ok(Ok((0, _))) => Err("нет текста".into()),
+        Ok(Ok(known)) => Ok(known),
         Ok(Err(error)) => Err(format!("{error:#}")),
         Err(_) => Err("не читается".into()),
     }
@@ -123,7 +127,7 @@ fn search(source: &Path, base: &Path, state: &Mutex<State>, stop: &AtomicBool) {
             state.more = true;
             return false;
         }
-        state.books.push(Found { name: inner.to_string_lossy().into_owned(), path, folder, letters: None, done, inside });
+        state.books.push(Found { name: inner.to_string_lossy().into_owned(), path, places: [(folder.clone(), done), (folder, done)], letters: None, inside });
         !stopped()
     });
     let count = {
@@ -135,9 +139,18 @@ fn search(source: &Path, base: &Path, state: &Mutex<State>, stop: &AtomicBool) {
         if stopped() {
             return;
         }
-        let path = lock(state).books[i].path.clone();
-        let letters = measure(&path);
-        lock(state).books[i].letters = Some(letters);
+        let (path, plain) = {
+            let state = lock(state);
+            (state.books[i].path.clone(), state.books[i].places[0].0.clone())
+        };
+        let known = measure(&path);
+        let author = known.as_ref().ok().and_then(|k| k.1.as_ref());
+        let folder = author.map(|a| record::with_author(base, &plain, a)).filter(|f| *f != plain).map(|f| unique(f, &mut taken));
+        let place = folder.map(|f| (f.clone(), record::recorded(&base.join(&f))));
+        let mut state = lock(state);
+        let book = &mut state.books[i];
+        book.places[1] = place.unwrap_or_else(|| book.places[0].clone());
+        book.letters = Some(known.map(|k| k.0));
     }
     lock(state).finished = true;
 }
@@ -163,7 +176,7 @@ impl Many {
     }
 
     /// `pace` — букв в секунду при прошлых записях полного и быстрого качества, 0 — неизвестно.
-    pub fn show(&mut self, ctx: &egui::Context, base: &Path, fast: &mut bool, pace: [f32; 2]) -> Option<Act> {
+    pub fn show(&mut self, ctx: &egui::Context, base: &Path, fast: &mut bool, by_author: &mut bool, pace: [f32; 2]) -> Option<Act> {
         let shared = self.state.clone();
         let state = lock(&shared);
         let books = &state.books;
@@ -196,7 +209,7 @@ impl Many {
                 ui.label("Здесь нет книг TXT, FB2 или FB2 в zip.");
             }
             ui.add_space(4.0);
-            let height = (ctx.content_rect().height() - 390.0).clamp(90.0, 460.0);
+            let height = (ctx.content_rect().height() - 420.0).clamp(90.0, 460.0);
             let shift = ui.input(|i| i.modifiers.shift);
             let row = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button) + 4.0);
             let mut touched = None;
@@ -208,8 +221,9 @@ impl Many {
                         Some(Ok(letters)) => format!(" · {}", duration(record::sound(*letters))),
                         Some(Err(error)) => format!(" · не прочитана: {error}"),
                     };
-                    if book.done > 0 {
-                        note += &format!(" · записано глав: {}", book.done);
+                    let (folder, done) = record::place(&book.places, *by_author);
+                    if *done > 0 {
+                        note += &format!(" · записано глав: {done}");
                     }
                     if book.inside > 1 {
                         note += &format!(" · в архиве книг: {}, запишется первая", book.inside);
@@ -224,7 +238,7 @@ impl Many {
                                 line.append(part, 0.0, egui::TextFormat { font_id: font.clone(), color, ..Default::default() });
                             }
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            if ui.checkbox(&mut chosen, line).changed() {
+                            if ui.checkbox(&mut chosen, line).on_hover_text(format!("Запишется в {}", base.join(folder).display())).changed() {
                                 touched = Some((i, chosen));
                             }
                         });
@@ -246,6 +260,7 @@ impl Many {
                 }
                 ui.add(egui::Label::new(format!("Куда: {}", base.display())).truncate());
             });
+            ui.checkbox(by_author, "Раскладывать по авторам").on_hover_text(crate::app::BY_AUTHOR);
             ui.weak("Подпапки сохраняются, у каждой книги своя папка. Готовые главы пропускаются: начатое можно продолжить на следующую ночь.");
             ui.horizontal(|ui| {
                 ui.label("Качество:");
@@ -267,7 +282,7 @@ impl Many {
             if state.free.is_some_and(|f| f < need) {
                 ui.colored_label(ui.visuals().warn_fg_color, "Места может не хватить. Когда оно кончится, запись остановится, готовые главы останутся.");
             }
-            if chosen.iter().any(|b| b.done > 0) {
+            if chosen.iter().any(|b| record::place(&b.places, *by_author).1 > 0) {
                 ui.weak("Расчёт без учёта уже готовых глав: на самом деле нужно меньше.");
             }
             ui.add_space(8.0);
@@ -278,7 +293,7 @@ impl Many {
                     _ => "Подождите…".into(),
                 };
                 if ui.add_enabled(!chosen.is_empty() && state.finished, egui::Button::new(label)).clicked() {
-                    let task = |b: &&Found| Some(Task { path: b.path.clone(), name: b.name.clone(), folder: b.folder.clone(), letters: *b.letters.as_ref()?.as_ref().ok()? });
+                    let task = |b: &&Found| Some(Task { path: b.path.clone(), name: b.name.clone(), folder: record::place(&b.places, *by_author).0.clone(), letters: *b.letters.as_ref()?.as_ref().ok()? });
                     act = Some(Act::Start(chosen.iter().filter_map(task).collect()));
                 }
                 if ui.button("Отмена").clicked() {
@@ -312,6 +327,11 @@ mod tests {
         write("Б.txt", "Текст книги.");
         write("Детективы/Ночь.fb2", "<FictionBook><body><section><p>Текст.</p></section></body></FictionBook>");
         write("Детективы/Ночь.txt", "Другая книга.");
+        let pair = |title: &str| format!("<FictionBook><description><title-info><author><first-name>Илья</first-name><last-name>Ильф</last-name></author></title-info></description><body><section><p>{title}</p></section></body></FictionBook>");
+        write("Юмор/Стулья.fb2", &pair("Стулья."));
+        write("Юмор/Телёнок.fb2", &pair("Телёнок."));
+        write("Юмор/Ильф Илья/Стулья.fb2", &pair("Стулья."));
+        write("записи/Юмор/Телёнок/001 - Глава.mp3", "");
         write("Детективы/обложка.jpg", "");
         write("Детективы/не книга.zip", "мусор");
         write("Пусто/пусто.txt", "");
@@ -321,14 +341,21 @@ mod tests {
         search(&root, &root.join("записи"), &state, &AtomicBool::new(false));
         let state = state.into_inner().unwrap();
         let rows: Vec<(String, String, bool, usize)> = state.books.iter()
-            .map(|b| (b.name.replace('\\', "/"), b.folder.to_string_lossy().replace('\\', "/"), matches!(b.letters, Some(Ok(_))), b.done)).collect();
+            .map(|b| (b.name.replace('\\', "/"), b.places[0].0.to_string_lossy().replace('\\', "/"), matches!(b.letters, Some(Ok(_))), b.places[0].1)).collect();
         let row = |a: &str, b: &str, c, d| (a.to_owned(), b.to_owned(), c, d);
         assert_eq!(rows, [
             row("Б.txt", "Б", true, 0),
             row("Детективы/Ночь.fb2", "Детективы/Ночь", true, 1),
             row("Детективы/Ночь.txt", "Детективы/Ночь (2)", true, 0),
             row("Пусто/пусто.txt", "Пусто/пусто", false, 0),
+            row("Юмор/Стулья.fb2", "Юмор/Стулья", true, 0),
+            row("Юмор/Телёнок.fb2", "Юмор/Телёнок", true, 1),
+            row("Юмор/Ильф Илья/Стулья.fb2", "Юмор/Ильф Илья/Стулья", true, 0),
         ]);
+        let by_author: Vec<String> = state.books[4..].iter().map(|b| record::place(&b.places, true).0.to_string_lossy().replace('\\', "/")).collect();
+        // Одинаковые книги не смешиваются, начатая продолжается на прежнем месте.
+        assert_eq!(by_author, ["Юмор/Ильф Илья/Стулья (2)", "Юмор/Телёнок", "Юмор/Ильф Илья/Стулья"]);
+        assert!(state.books[..4].iter().all(|b| b.places[0].0 == b.places[1].0));
         assert!(state.finished && state.free.is_some());
         std::fs::remove_dir_all(root).unwrap();
     }
